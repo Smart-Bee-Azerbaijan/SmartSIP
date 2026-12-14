@@ -1,0 +1,76 @@
+# SmartSIP
+
+A lightweight web admin for [Asterisk](https://www.asterisk.org/) PBX on small boxes (Raspberry Pi, mini PCs, VMs).
+
+The goal: take a bare Debian / Raspberry Pi OS machine to a working office PBX — install, configure, monitor and troubleshoot — entirely from a browser, without hand-editing `pjsip.conf`.
+
+> Status: **v0.1 — read-only monitoring.** Configuration features are on the roadmap below and not implemented yet.
+> The interface is currently in Azerbaijani.
+
+## What works today (v0.1)
+
+- **Trunk status** — every outbound registration and whether it is up.
+- **Extensions** — state of each endpoint, the device IP and round-trip time.
+- **Live calls** — who is talking to whom, and for how long.
+- **Call history** — search and filter the CDR by number, name, direction, result and date.
+- **Recordings** — play or download call recordings in the browser.
+- **Asterisk log** — the latest lines of the Asterisk message log.
+
+It never writes to Asterisk: it runs a fixed set of `asterisk -rx "… show …"` commands and reads the CDR, recording and log files.
+
+## Requirements
+
+- Asterisk 16 or newer, using PJSIP
+- Python 3.7+ (standard library only — nothing to `pip install`)
+- CSV call records enabled (`cdr_csv`, with `loguniqueid=yes` so recordings can be matched to calls)
+- Recordings named `<UNIQUEID>-….wav`, e.g. `MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)`
+
+## Install
+
+On the Asterisk machine:
+
+```sh
+git clone https://github.com/Smart-Bee-Azerbaijan/SmartSIP.git
+cd SmartSIP
+sudo ./install.sh
+```
+
+The installer copies SmartSIP to `/opt/smartsip`, creates `/opt/smartsip/.env` with a random admin password (printed once at the end), and starts the `smartsip` systemd service as the `asterisk` user.
+
+Then open `http://<server-ip>:8090` and sign in as `admin`.
+
+## Configuration
+
+Settings live in `/opt/smartsip/.env`; see [.env.example](.env.example). Restart after changes: `sudo systemctl restart smartsip`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SMARTSIP_USER` | `admin` | Login name |
+| `SMARTSIP_PASSWORD` | — (required) | Login password |
+| `SMARTSIP_PORT` | `8090` | HTTP port |
+| `SMARTSIP_ALLOW` | `127.0.0.0/8,192.168.1.0/24` | Networks allowed to connect (comma-separated CIDRs) |
+| `SMARTSIP_TZ_HOURS` | `4` | Offset from UTC used to display call times (CDR is read as UTC) |
+| `SMARTSIP_CDR` | `/var/log/asterisk/cdr-csv/Master.csv` | CDR file |
+| `SMARTSIP_MONITOR` | `/var/spool/asterisk/monitor` | Recordings directory |
+| `SMARTSIP_LOG` | `/var/log/asterisk/messages` | Asterisk log file |
+
+## Security
+
+SmartSIP serves plain HTTP with Basic authentication. Keep it on a trusted LAN: restrict `SMARTSIP_ALLOW` to your office network and do not expose the port to the internet. Put it behind a TLS reverse proxy if you need remote access.
+
+## Roadmap
+
+| Version | Scope |
+|---|---|
+| 0.1 | Monitoring: trunks, extensions, live calls, call history, recordings, log ✅ |
+| 0.2 | **Extensions** — create, edit, delete, reset passwords; every change backed up, validated and reloaded, with one-click rollback |
+| 0.3 | **Trunks and call routing** — SIP trunks, inbound routes (DID → extension / group / IVR), outbound rules, ring groups, IVR menus, recording policy |
+| 0.4 | **Diagnostics** — trunk reachability (ping, route, ARP), SIP trace, NAT check, failed-login report, power / disk / temperature health |
+| 0.5 | **System** — network and IP settings, hostname, time zone, TLS certificates, firewall, backup and restore |
+| 0.6 | **Installer** — bare OS to working PBX: installs or builds Asterisk, applies a sane default configuration, first-run wizard |
+| 0.7 | **Kubernetes** — container image and Helm chart to deploy Asterisk + SmartSIP on a cluster (host networking for SIP/RTP, persistent config and recordings) |
+| later | Browser softphone (WebRTC), REST API, roles, English and Russian UI |
+
+## License
+
+[MIT](LICENSE)

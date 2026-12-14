@@ -1,0 +1,37 @@
+#!/bin/sh
+# SmartSIP installer: copies the app to /opt/smartsip and runs it as a systemd service.
+# Safe to re-run: it upgrades the code and keeps an existing /opt/smartsip/.env.
+set -e
+
+[ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo ./install.sh" >&2; exit 1; }
+SRC=$(cd "$(dirname "$0")" && pwd)
+DEST=/opt/smartsip
+
+id asterisk >/dev/null 2>&1 || { echo "User 'asterisk' not found - install Asterisk first." >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "python3 not found." >&2; exit 1; }
+
+mkdir -p "$DEST"
+install -o root -g root -m 644 "$SRC/smartsip.py" "$DEST/smartsip.py"
+
+NEW_PASSWORD=
+if [ ! -f "$DEST/.env" ]; then
+  NEW_PASSWORD=$(tr -dc 'a-z0-9' </dev/urandom | head -c 14)
+  sed "s|^SMARTSIP_PASSWORD=.*|SMARTSIP_PASSWORD=$NEW_PASSWORD|" "$SRC/.env.example" > "$DEST/.env"
+  chown root:asterisk "$DEST/.env"
+  chmod 640 "$DEST/.env"
+fi
+
+install -o root -g root -m 644 "$SRC/deploy/smartsip.service" /etc/systemd/system/smartsip.service
+systemctl daemon-reload
+systemctl enable smartsip.service >/dev/null 2>&1
+systemctl restart smartsip.service
+sleep 2
+
+PORT=$(grep '^SMARTSIP_PORT=' "$DEST/.env" | cut -d= -f2)
+if systemctl is-active --quiet smartsip.service; then
+  echo "SmartSIP is running on port ${PORT:-8090}."
+  [ -n "$NEW_PASSWORD" ] && echo "Login: admin / $NEW_PASSWORD   (stored in $DEST/.env)"
+else
+  echo "SmartSIP failed to start. Check: journalctl -u smartsip -n 30" >&2
+  exit 1
+fi

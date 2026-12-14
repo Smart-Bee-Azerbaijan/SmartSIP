@@ -1,0 +1,20 @@
+[Unit]
+Description=SmartSIP - web admin for Asterisk
+After=network-online.target asterisk.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=asterisk
+Group=asterisk
+EnvironmentFile=/opt/smartsip/.env
+ExecStart=/usr/bin/python3 -B /opt/smartsip/smartsip.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
