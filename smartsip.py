@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.3.1'
+VERSION = '0.3.2'
 
 
 def env(name, default=None):
@@ -1572,10 +1572,13 @@ PAGE = r"""<!doctype html>
 <html lang="az"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SmartSIP</title>
 <style>
-:root{--bg:#f3f5f8;--card:#fff;--side:#111827;--sidefg:#c9d1de;--sideact:#1f2a3d;--fg:#18202e;--mut:#667085;--line:#e4e7ec;--soft:#f7f8fa;
---ok:#12805c;--okbg:#e2f5ed;--bad:#b42318;--badbg:#fdecea;--warn:#b25e09;--warnbg:#fdf1e0;--info:#3b5bdb;--infobg:#e9eeff;--acc:#2f5fe0}
-@media(prefers-color-scheme:dark){:root{--bg:#0e1116;--card:#171b22;--side:#0a0d12;--sidefg:#aeb7c6;--sideact:#1b2331;--fg:#e5e8ee;--mut:#8e98a8;--line:#272d38;--soft:#1c2129;
---ok:#4fcf9f;--okbg:#12322a;--bad:#ff8f84;--badbg:#3a1b18;--warn:#f3b562;--warnbg:#38290f;--info:#9db4ff;--infobg:#1b2547;--acc:#7fa2ff}}
+:root{--bg:#f3f6fa;--card:#fff;--side:#171e26;--sidefg:#a6abb2;--sideact:rgba(255,255,255,.08);--fg:#171e26;--mut:#70767d;--line:#ebeef2;--soft:#f7f8fa;
+--ok:#12805c;--okbg:#e3f6ec;--bad:#d61e24;--badbg:#fdeaea;--warn:#8a6a00;--warnbg:#fff2c2;--info:#0f78d4;--infobg:#e4f1fc;--acc:#0f78d4;
+--brand:#f4c20a;--pbg:#171e26;--pfg:#fff;--phov:#2b333d;--edge:rgba(24,32,41,.12);--shadow:0 4px 12px rgba(23,30,38,.04);
+--mono:"SF Mono",SFMono-Regular,ui-monospace,"Cascadia Mono",Consolas,Menlo,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#0f141a;--card:#171e26;--side:#0b0f14;--sidefg:#a6abb2;--fg:#f3f6fa;--mut:#8d9299;--line:#2b333d;--soft:#1e2630;
+--ok:#5fd3a0;--okbg:#143328;--bad:#ff7b7b;--badbg:#3b1a1c;--warn:#f7d554;--warnbg:#3a3008;--info:#3797e5;--infobg:#10293f;--acc:#3797e5;
+--pbg:#fff;--pfg:#171e26;--phov:#ebeef2;--edge:rgba(255,255,255,.14);--shadow:0 4px 12px rgba(0,0,0,.18)}}
 *{box-sizing:border-box}html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex}
 aside{width:228px;flex:none;background:var(--side);color:var(--sidefg);display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
@@ -1633,6 +1636,31 @@ button.s{padding:4px 10px;font-size:12.5px}button.dng{color:var(--bad);border-co
 @media(max-width:820px){body{flex-direction:column}aside{width:auto;height:auto;position:static;flex-direction:row;align-items:center}
 .brand{padding:10px 14px}nav{flex-direction:row;padding:6px}nav a span.l{display:none}.foot{display:none}header{padding:12px 16px}#page{padding:16px}
 dl{grid-template-columns:130px 1fr}}
+
+/* Tərz: smartbee.az — mürəkkəb fon, sarı aksent, monospace menyu və düymələr, yumşaq kölgəli plitələr */
+body{font-family:"SF Pro Display",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.brand{font-weight:650;letter-spacing:-.2px;font-size:18px}.brand i{background:var(--brand);color:#171e26;font-weight:800;width:30px;height:30px}
+nav a{font-family:var(--mono);font-size:13px;letter-spacing:.2px;transition:background .2s,color .2s}
+nav a.on{box-shadow:none}nav a.on svg{stroke:var(--brand)}nav a .n{background:var(--brand);color:#171e26;font-family:var(--mono)}
+.foot{font-family:var(--mono);border-top-color:rgba(255,255,255,.08)}
+header{margin:12px 26px 0;max-width:1508px;padding:12px 20px;border:0;border-radius:16px;top:12px;box-shadow:var(--shadow);
+ background:color-mix(in srgb,var(--card) 80%,transparent);-webkit-backdrop-filter:blur(22px);backdrop-filter:blur(22px)}
+header h1{font-size:20px;font-weight:600;letter-spacing:-.2px}header small{font-family:var(--mono);font-size:12px}
+#page{padding-top:18px}
+.card,.tile{border-radius:16px;box-shadow:var(--shadow)}
+.tile .k,th,.grp{font-family:var(--mono);font-weight:500;letter-spacing:.4px}
+.tile .v{font-size:32px;font-weight:600;letter-spacing:-.5px}.card>h2{font-size:15px;font-weight:600}
+input,select,button{border-color:var(--edge)}input:focus,select:focus{outline-color:var(--brand)}
+button{font-family:var(--mono);font-size:13px;font-weight:500;letter-spacing:.2px;transition:background .2s,color .2s,border-color .2s}
+button:hover{background:var(--pbg);color:var(--pfg);border-color:var(--pbg)}
+button.p{background:var(--pbg);border-color:var(--pbg);color:var(--pfg)}button.p:hover{background:var(--phov);border-color:var(--phov);filter:none}
+button.dng:hover{background:var(--bad);border-color:var(--bad);color:#fff}button:disabled{pointer-events:none}
+.b{font-family:var(--mono);font-size:11.5px;font-weight:500;border-radius:6px;padding:3px 9px}
+a{color:var(--fg);text-decoration-color:var(--brand);text-decoration-thickness:2px;text-underline-offset:3px}
+.card>h2 a{font-family:var(--mono);font-size:12.5px;font-weight:500}
+.meter i{background:var(--brand)}.dlg{border-radius:16px}.dlg h2{font-weight:600}
+.note code,dd code,.hint code{font-family:var(--mono)}pre{font-family:var(--mono)}
+@media(max-width:820px){header{margin:10px 12px 0;top:8px}}
 </style></head><body>
 <aside>
  <div class="brand"><i>S</i>SmartSIP</div>
