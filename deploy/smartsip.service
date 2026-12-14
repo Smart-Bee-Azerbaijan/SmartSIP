@@ -16,6 +16,8 @@ AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
 NoNewPrivileges=true
 ProtectSystem=strict
+# Extension management: SmartSIP's database and the Asterisk include files it generates.
+ReadWritePaths=-/var/lib/smartsip -/etc/asterisk/smartsip
 ProtectHome=true
 PrivateTmp=true
 

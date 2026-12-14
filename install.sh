@@ -12,6 +12,10 @@ command -v python3 >/dev/null 2>&1 || { echo "python3 not found." >&2; exit 1; }
 
 mkdir -p "$DEST"
 install -o root -g root -m 644 "$SRC/smartsip.py" "$DEST/smartsip.py"
+mkdir -p "$DEST/migrations"
+install -o root -g root -m 644 "$SRC"/migrations/*.sql "$DEST/migrations/"
+# State owned by SmartSIP: its database + backups, and the config files it generates for Asterisk.
+install -d -o asterisk -g asterisk -m 750 /var/lib/smartsip /var/lib/smartsip/backups /etc/asterisk/smartsip
 
 NEW_PASSWORD=
 if [ ! -f "$DEST/.env" ]; then

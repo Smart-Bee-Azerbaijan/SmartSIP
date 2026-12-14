@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """SmartSIP — Asterisk üçün yüngül veb admin paneli.
 
-v0.x yalnız oxuyur: status, canlı zənglər, zəng tarixçəsi, yazılar, diaqnostika, sistem, loq.
-Asılılıq yoxdur (yalnız Python 3 standart kitabxanası). Asterisk-ə heç nə yazmır: yalnız sabit
-`asterisk -rx "... show ..."` əmrlərini icra edir və CDR / yazı / loq fayllarını oxuyur.
-Ayarlar mühit dəyişənlərindən gəlir (bax: .env.example).
+Monitorinq: status, canlı zənglər, zəng tarixçəsi, yazılar, diaqnostika, sistem, loq.
+İdarəetmə: daxili nömrələr (yarat / dəyiş / sil). Nömrələr SmartSIP-in öz bazasında saxlanır və
+Asterisk konfiqurasiyası ondan yaradılır; hər dəyişiklik ehtiyat nüsxə + yoxlama + uğursuzluqda
+geri qaytarma ilə tətbiq olunur. İdarəetməni aktiv etmək üçün bir dəfə: `smartsip.py adopt`.
+Asılılıq yoxdur (yalnız Python 3 standart kitabxanası). Ayarlar: bax .env.example.
 """
-import base64, csv, hmac, ipaddress, json, os, platform, re, shutil, socket, subprocess, threading, time
+import base64, csv, hmac, ipaddress, json, os, platform, re, secrets, shutil, socket, sqlite3, subprocess, sys, threading, time
+from collections import Counter
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.1.1'
+VERSION = '0.2.0'
 
 
 def env(name, default=None):
@@ -22,8 +25,6 @@ def env(name, default=None):
 
 USER = env('USER', 'admin')
 PASS = env('PASSWORD')
-if not PASS:
-    raise SystemExit('SMARTSIP_PASSWORD təyin edilməyib (bax: .env.example)')
 PORT = int(env('PORT', '8090'))
 ALLOW = [ipaddress.ip_network(x.strip()) for x in
          env('ALLOW', '127.0.0.0/8,192.168.1.0/24').split(',') if x.strip()]
@@ -58,7 +59,7 @@ def sh(args, timeout=5):
 
 
 def cli(cmd):
-    """Yalnız kodda sabit yazılmış 'show' əmrləri üçün çağırılır (istifadəçi girişi buraya düşmür)."""
+    """Yalnız kodda sabit yazılmış əmrlər üçün; dəyişən hissə yalnız yoxlanmış nömrə (rəqəmlər) ola bilər."""
     return sh([ASTERISK, '-rx', cmd], 6)[1]
 
 
@@ -114,7 +115,8 @@ def recordings():
         idx = {}
         try:
             for n in os.listdir(MON):
-                if n.endswith('.wav'):
+                # 44 bayt = yalnız WAV başlığı: səs yazılmayıb (zəng cavablanmayıb)
+                if n.endswith('.wav') and os.path.getsize(os.path.join(MON, n)) > 44:
                     idx[n.split('-', 1)[0]] = n
         except OSError:
             pass
@@ -142,7 +144,7 @@ def query_cdr(q):
         day = r['start'][:10]
         if (d1 and day < d1) or (d2 and day > d2):
             continue
-        f = rec.get(r['uid'])
+        f = rec.get(r['uid']) if r['bill'] > 0 else None   # eyni zəngin cavabsız cəhd sətirlərinə yazı bağlanmır
         if only_rec and not f:
             continue
         if text and text not in (r['src'] + ' ' + r['dst'] + ' ' + names.get(r['src'], '') + ' ' + names.get(r['dst'], '')).lower():
@@ -158,6 +160,7 @@ def query_cdr(q):
 def status():
     def read():
         _, names, last = load_cdr()
+        own = ext_names()
         regs = []
         for l in cli('pjsip show registrations').splitlines():
             m = re.match(r'\s*([^\s/<]+)/(sip:\S+)\s+(\S+)\s+(\w+)', l)
@@ -176,7 +179,7 @@ def status():
             if m:
                 ext = m.group(1).split('/')[0]
                 if ext.isdigit():
-                    phones.append({'ext': ext, 'name': names.get(ext, ''), 'state': m.group(2),
+                    phones.append({'ext': ext, 'name': own.get(ext) or names.get(ext, ''), 'managed': ext in own, 'state': m.group(2),
                                    'calls': int(m.group(3)), 'contacts': contacts.get(ext, []),
                                    'last': last.get(ext, '')})
         chans = []
@@ -186,7 +189,7 @@ def status():
                 chans.append({'chan': p[0], 'exten': p[2], 'state': p[4], 'app': p[5], 'cid': p[7],
                               'dur': int(p[11]) if p[11].isdigit() else 0})
         return {'regs': regs, 'phones': phones, 'channels': chans,
-                'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION}
+                'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION, 'managed': managed()}
     return cached('status', 3, read)
 
 
@@ -358,6 +361,430 @@ def tail_log(n):
     return {'file': LOG, 'lines': []}
 
 
+# ---------------------------------------------------------------- nömrələrin idarəsi
+
+STATE = env('STATE_DIR', '/var/lib/smartsip')
+DB = os.path.join(STATE, 'smartsip.db')
+BACKUPS = os.path.join(STATE, 'backups')
+AST_ETC = env('ASTERISK_ETC', '/etc/asterisk')
+GEN_DIR = os.path.join(AST_ETC, 'smartsip')
+GEN_PJSIP = os.path.join(GEN_DIR, 'pjsip_extensions.conf')
+GEN_DIAL = os.path.join(GEN_DIR, 'extensions.conf')
+DIAL_CONTEXT = 'smartsip-extensions'
+EXT_RE = re.compile(r'[1-8]\d{2,4}')
+NAME_BAD = re.compile(r'["<>;\[\]\\\r\n]')
+PASS_RE = re.compile(r'[A-Za-z0-9._~!@#%^*+=\-]{8,64}')
+FALLBACK_PROFILE = {
+    'endpoint': [['context', 'internal'], ['disallow', 'all'], ['allow', 'ulaw'], ['allow', 'alaw'],
+                 ['dtmf_mode', 'rfc4733'], ['allow_transfer', 'yes'], ['rtp_symmetric', 'yes'],
+                 ['rewrite_contact', 'yes'], ['force_rport', 'yes'], ['direct_media', 'no']],
+    'auth': [['auth_type', 'userpass']],
+    'aor': [['max_contacts', '3'], ['qualify_frequency', '30']]}
+MIGRATIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'migrations')
+_apply_lock = threading.Lock()
+
+
+class UserError(Exception):
+    """İstifadəçiyə göstərilən xəta (yanlış giriş və ya tətbiq olunmayan dəyişiklik)."""
+
+
+def db():
+    c = sqlite3.connect(DB, timeout=10, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def migrate():
+    """migrations/NNN_ad.up.sql fayllarından hələ tətbiq olunmayanları nömrə sırası ilə tətbiq edir."""
+    with closing(db()) as c:
+        c.execute('CREATE TABLE IF NOT EXISTS schema_migrations(version TEXT PRIMARY KEY, applied TEXT NOT NULL)')
+        done = {r[0] for r in c.execute('SELECT version FROM schema_migrations')}
+        for f in sorted(x for x in os.listdir(MIGRATIONS) if x.endswith('.up.sql')):
+            v = f[:-len('.up.sql')]
+            if v not in done:
+                c.executescript('BEGIN;\n' + read_file(os.path.join(MIGRATIONS, f)) + '\nCOMMIT;')
+                c.execute('INSERT INTO schema_migrations VALUES(?,?)', (v, now_s()))
+
+
+def now_s():
+    return datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def managed():
+    def read():
+        if not os.path.exists(DB):
+            return False
+        try:
+            with closing(db()) as c:
+                r = c.execute("SELECT value FROM settings WHERE key='adopted'").fetchone()
+                return bool(r and r[0] == '1')
+        except sqlite3.Error:
+            return False
+    return cached('managed', 5, read)
+
+
+def ext_names():
+    """{nömrə: ad} — SmartSIP-in idarə etdiyi nömrələr (idarəetmə aktiv deyilsə boş)."""
+    def read():
+        if not managed():
+            return {}
+        with closing(db()) as c:
+            return {r['ext']: r['name'] for r in c.execute('SELECT ext, name FROM extensions')}
+    return cached('ext_names', 3, read)
+
+
+def render(rows):
+    """Bazadakı nömrələrdən (pjsip mətni, dialplan mətni) yaradır."""
+    head = ['; SmartSIP tərəfindən yaradılıb. Əl ilə dəyişməyin: növbəti dəyişiklikdə üstündən yazılacaq.', '']
+    p, d = list(head), head + ['[%s]' % DIAL_CONTEXT]
+    for r in sorted(rows, key=lambda r: int(r['ext'])):
+        e, name = r['ext'], r['name']
+        p += ['[%s]' % e, 'type=endpoint']
+        p += ['%s=%s' % (k, v) for k, v in json.loads(r['endpoint_opts']) if not (name and k == 'callerid')]
+        if name:
+            p.append('callerid="%s" <%s>' % (name, e))
+        p += ['auth=' + r['auth_name'], 'aors=' + r['aor_name'], '', '[%s]' % r['auth_name'], 'type=auth']
+        p += ['%s=%s' % (k, v) for k, v in json.loads(r['auth_opts'])]
+        p += ['username=' + r['auth_user'], 'password=' + r['password'], '', '[%s]' % r['aor_name'], 'type=aor']
+        p += ['%s=%s' % (k, v) for k, v in json.loads(r['aor_opts'])] + ['']
+        d += ['exten => %s,1,NoOp(SmartSIP: ${CALLERID(num)} -> ${EXTEN})' % e,
+              ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
+              ' same => n,Dial(PJSIP/${EXTEN},25)', ' same => n,Hangup()']
+    return '\n'.join(p) + '\n', '\n'.join(d) + '\n'
+
+
+def write_atomic(path, text):
+    tmp = path + '.new'
+    with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(text)
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, path)
+
+
+def reload_asterisk():
+    cli('module reload res_pjsip.so')
+    cli('dialplan reload')
+
+
+def endpoint_exists(ext):
+    return bool(re.search(r'^\s*Endpoint:\s+%s\b' % re.escape(ext), cli('pjsip show endpoint ' + ext), re.M))
+
+
+def wait_endpoint(ext, should_exist):
+    for _ in range(12):
+        if endpoint_exists(ext) == should_exist:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def backup_generated(label):
+    d = os.path.join(BACKUPS, datetime.now(TZ).strftime('%Y%m%d-%H%M%S') + '-' + label)
+    os.makedirs(d, mode=0o750, exist_ok=True)
+    for f in (GEN_PJSIP, GEN_DIAL):
+        if os.path.exists(f):
+            shutil.copy2(f, d)
+    old = sorted(x for x in os.listdir(BACKUPS) if not x.startswith('adopt'))
+    for x in old[:-50]:
+        shutil.rmtree(os.path.join(BACKUPS, x), ignore_errors=True)
+
+
+def change(action, ext, mutate, detail=''):
+    """Bazanı dəyişir, konfiqurasiyanı yenidən yaradır, Asterisk-i yeniləyir və nəticəni yoxlayır.
+    Asterisk dəyişikliyi qəbul etməsə, fayllar və baza əvvəlki vəziyyətə qaytarılır."""
+    if not managed():
+        raise UserError('Nömrələrin idarəsi aktiv deyil.')
+    with _apply_lock, closing(db()) as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            mutate(c)
+            new_p, new_d = render(c.execute('SELECT * FROM extensions').fetchall())
+            old_p, old_d = read_file(GEN_PJSIP) + '\n', read_file(GEN_DIAL) + '\n'
+            backup_generated(action + '-' + ext)
+            write_atomic(GEN_PJSIP, new_p)
+            write_atomic(GEN_DIAL, new_d)
+            reload_asterisk()
+            if not wait_endpoint(ext, action != 'delete'):
+                write_atomic(GEN_PJSIP, old_p)
+                write_atomic(GEN_DIAL, old_d)
+                reload_asterisk()
+                raise UserError('Asterisk dəyişikliyi qəbul etmədi; əvvəlki vəziyyət bərpa olundu.')
+            c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), action, ext, detail))
+            c.execute('COMMIT')
+        except BaseException:
+            if c.in_transaction:
+                c.execute('ROLLBACK')
+            raise
+    with _lock:
+        for k in ('status', 'ext_names', 'diag'):
+            _cache.pop(k, None)
+
+
+def clean_name(v):
+    name = str(v or '').strip()
+    if len(name) > 40 or NAME_BAD.search(name):
+        raise UserError('Ad 40 simvoldan qısa olmalı və " < > ; [ ] \\ işarələri olmamalıdır.')
+    return name
+
+
+def clean_password(v):
+    pw = str(v or '')
+    if not PASS_RE.fullmatch(pw):
+        raise UserError('Parol 8–64 simvol olmalıdır: hərf, rəqəm və . _ ~ ! @ # % ^ * + = - işarələri.')
+    return pw
+
+
+def ext_get(ext):
+    with closing(db()) as c:
+        r = c.execute('SELECT * FROM extensions WHERE ext=?', (ext,)).fetchone()
+    if not r:
+        raise UserError('Nömrə tapılmadı.')
+    addr = (system()['addresses'] or [''])[0]
+    ip = re.search(r'(\d+\.\d+\.\d+\.\d+)', addr)
+    opts = json.loads(r['endpoint_opts'])
+    return {'ext': r['ext'], 'name': r['name'], 'password': r['password'], 'user': r['auth_user'],
+            'server': ip.group(1) if ip else socket.gethostname(), 'port': 5060,
+            'webrtc': ['webrtc', 'yes'] in opts, 'created': r['created'], 'updated': r['updated']}
+
+
+def ext_create(data):
+    ext = str(data.get('ext', '')).strip()
+    if not EXT_RE.fullmatch(ext):
+        raise UserError('Nömrə 3–5 rəqəm olmalı və 1–8 ilə başlamalıdır.')
+    name, pw = clean_name(data.get('name')), clean_password(data.get('password') or secrets.token_urlsafe(12).replace('_', 'x'))
+    if endpoint_exists(ext):
+        raise UserError('%s nömrəsi artıq mövcuddur.' % ext)
+
+    def mutate(c):
+        if c.execute('SELECT 1 FROM extensions WHERE ext=?', (ext,)).fetchone():
+            raise UserError('%s nömrəsi artıq mövcuddur.' % ext)
+        row = c.execute("SELECT value FROM settings WHERE key='default_profile'").fetchone()
+        prof = json.loads(row[0]) if row else FALLBACK_PROFILE
+        t = now_s()
+        c.execute('INSERT INTO extensions VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                  (ext, name, pw, ext, 'auth' + ext, ext, json.dumps(prof['endpoint']),
+                   json.dumps(prof['auth']), json.dumps(prof['aor']), t, t))
+    change('create', ext, mutate, name)
+    return ext_get(ext)
+
+
+def ext_update(ext, data):
+    cur = ext_get(ext)
+    name = clean_name(data['name']) if 'name' in data else cur['name']
+    pw = clean_password(data['password']) if data.get('password') and data['password'] != cur['password'] else cur['password']
+    what = [x for x, ch in (('ad', name != cur['name']), ('parol', pw != cur['password'])) if ch]
+    if not what:
+        return cur
+    change('update', ext, lambda c: c.execute('UPDATE extensions SET name=?, password=?, updated=? WHERE ext=?',
+                                              (name, pw, now_s(), ext)), ', '.join(what))
+    return ext_get(ext)
+
+
+def ext_delete(ext):
+    ext_get(ext)
+    change('delete', ext, lambda c: c.execute('DELETE FROM extensions WHERE ext=?', (ext,)))
+    return {'deleted': ext}
+
+
+def audit_list():
+    if not managed():
+        return []
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute('SELECT at, action, ext, detail FROM audit ORDER BY id DESC LIMIT 30')]
+
+
+# ---------------------------------------------------------------- adopt: mövcud konfiqurasiyanın idxalı
+
+def parse_conf(text):
+    lines, secs, cur = text.split('\n'), [], None
+    for i, l in enumerate(lines):
+        m = re.match(r'\s*\[([^\]]+)\]\s*(\()?', l)
+        if m:
+            if cur:
+                cur['end'] = i
+            cur = {'name': m.group(1).strip(), 'start': i, 'end': len(lines), 'type': '', 'opts': [],
+                   'tpl': bool(m.group(2)), 'semi': False}
+            secs.append(cur)
+            continue
+        if cur is None:
+            continue
+        s = l.split(';', 1)[0].strip()
+        if not s or s.startswith('#') or '=' not in s:
+            continue
+        k, v = (x.strip() for x in s.split('=', 1))
+        if v.startswith('>'):
+            v = v[1:].strip()
+        if k == 'password' and ';' in l:
+            cur['semi'] = True
+        if k == 'type':
+            cur['type'] = v
+        else:
+            cur['opts'].append([k, v])
+    return lines, secs
+
+
+def cli_params(cmd):
+    return dict(re.findall(r'^\s+(\w+)\s+: ?(.*?)\s*$', cli(cmd), re.M))
+
+
+def adopt(dry_run):
+    pj, ex = os.path.join(AST_ETC, 'pjsip.conf'), os.path.join(AST_ETC, 'extensions.conf')
+    if os.path.exists(DB) and managed():
+        raise SystemExit('Artıq aktivdir: nömrələr SmartSIP tərəfindən idarə olunur.')
+    if not dry_run and os.geteuid() != 0:
+        raise SystemExit('root kimi icra edin: sudo python3 smartsip.py adopt')
+    pj_text, ex_text = open(pj, encoding='utf-8').read(), open(ex, encoding='utf-8').read()
+    lines, secs = parse_conf(pj_text)
+    by = {}
+    for i, s in enumerate(secs):
+        by.setdefault(s['name'], []).append(i)
+    rows, rm, skipped = [], set(), []
+    for i, s in enumerate(secs):
+        if s['type'] != 'endpoint' or not s['name'].isdigit():
+            continue
+        ext = s['name']
+        o = s['opts']
+        auths = [x.strip() for k, v in o if k == 'auth' for x in v.split(',')]
+        aors = [x.strip() for k, v in o if k == 'aors' for x in v.split(',')]
+        a = [j for n in auths for j in by.get(n, []) if secs[j]['type'] == 'auth'] if len(auths) == 1 else []
+        r = [j for n in aors for j in by.get(n, []) if secs[j]['type'] == 'aor'] if len(aors) == 1 else []
+        same = [j for j in by[ext] if j != i and j not in r and j not in a]
+        if len(a) != 1 or len(r) != 1 or same or s['tpl'] or secs[a[0]]['tpl'] or secs[r[0]]['tpl'] or secs[a[0]]['semi'] \
+                or not EXT_RE.fullmatch(ext) or len([j for j in by[ext] if secs[j]['type'] == 'endpoint']) != 1:
+            skipped.append(ext)
+            continue
+        ao = dict(secs[a[0]]['opts'])
+        if 'username' not in ao or 'password' not in ao:
+            skipped.append(ext)
+            continue
+        rows.append({'ext': ext, 'name': '', 'password': ao['password'], 'auth_user': ao['username'],
+                     'auth_name': auths[0], 'aor_name': aors[0],
+                     'endpoint_opts': json.dumps([x for x in o if x[0] not in ('auth', 'aors')]),
+                     'auth_opts': json.dumps([x for x in secs[a[0]]['opts'] if x[0] not in ('username', 'password')]),
+                     'aor_opts': json.dumps(secs[r[0]]['opts'])})
+        rm.update((i, a[0], r[0]))
+    if not rows:
+        raise SystemExit('İdxal ediləcək nömrə tapılmadı.')
+    contexts = sorted({v for row in rows for k, v in json.loads(row['endpoint_opts']) if k == 'context'})
+    missing_ctx = [c for c in contexts if not re.search(r'^\s*\[%s\]' % re.escape(c), ex_text, re.M)]
+    sig = Counter((r['endpoint_opts'], r['auth_opts'], r['aor_opts']) for r in rows).most_common(1)[0][0]
+    profile = {'endpoint': json.loads(sig[0]), 'auth': json.loads(sig[1]), 'aor': json.loads(sig[2])}
+
+    def tail_start(s):
+        j = s['end']
+        while j > s['start'] + 1 and (not lines[j - 1].strip() or lines[j - 1].lstrip().startswith(';')):
+            j -= 1
+        return j
+    drop = set()
+    for i, s in enumerate(secs):
+        nxt = i + 1 in rm
+        if i in rm:
+            drop.update(range(s['start'], s['end'] if (nxt or i + 1 == len(secs)) else tail_start(s)))
+        elif nxt:
+            drop.update(range(tail_start(s), s['end']))
+    kept = '\n'.join(l for i, l in enumerate(lines) if i not in drop)
+    kept = re.sub(r'\n{3,}', '\n\n', kept).rstrip('\n')
+    new_pj = kept + '\n\n; Daxili nömrələr SmartSIP tərəfindən idarə olunur (əl ilə dəyişməyin).\n#include smartsip/pjsip_extensions.conf\n'
+    new_ex = ex_text
+    for c in contexts:
+        if c not in missing_ctx:
+            new_ex = re.sub(r'^(\s*\[%s\][^\n]*\n)' % re.escape(c), r'\1include => %s\n' % DIAL_CONTEXT, new_ex, 1, re.M)
+    new_ex = new_ex.rstrip('\n') + '\n\n; Daxili nömrələrin zəng qaydaları SmartSIP tərəfindən yaradılır.\n#include smartsip/extensions.conf\n'
+    gen_p, gen_d = render(rows)
+
+    print('İdxal olunacaq nömrələr (%d): %s' % (len(rows), ', '.join(r['ext'] for r in rows)))
+    print('Toxunulmayan (qeyri-standart) nömrələr: %s' % (', '.join(skipped) or 'yoxdur'))
+    print('pjsip.conf: %d sətirdən %d-i çıxarılır, #include əlavə olunur' % (len(lines), len(drop)))
+    print('extensions.conf: [%s] kontekst(lər)inə "include => %s" əlavə olunur' % (', '.join(contexts), DIAL_CONTEXT))
+    if missing_ctx:
+        raise SystemExit('extensions.conf-da kontekst tapılmadı: ' + ', '.join(missing_ctx))
+    print('Yeni nömrələr üçün standart profil: ' + ' '.join('%s=%s' % (k, v) for k, v in profile['endpoint']))
+    if dry_run:
+        if '--preview' in sys.argv:   # yaradılacaq faylları baxış üçün ayrıca qovluğa yazır
+            out = sys.argv[sys.argv.index('--preview') + 1]
+            os.makedirs(out, exist_ok=True)
+            for n, text in (('pjsip.conf', new_pj), ('extensions.conf', new_ex), ('pjsip_extensions.conf', gen_p), ('smartsip_extensions.conf', gen_d)):
+                with open(os.path.join(out, n), 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(text)
+        print('\n(sınaq rejimi — heç nə dəyişdirilmədi)')
+        return
+
+    triples = [(r['ext'], r['auth_name'], r['aor_name']) for r in rows]
+    snap = lambda: {e: (cli_params('pjsip show endpoint ' + e), cli_params('pjsip show auth ' + a), cli_params('pjsip show aor ' + r))
+                    for e, a, r in triples}
+    eps = lambda: sorted(re.findall(r'^\s*Endpoint:\s+([^\s/<]+)', cli('pjsip show endpoints'), re.M))
+    before, before_eps = snap(), eps()
+    if any(not v[0] for v in before.values()):
+        raise SystemExit('Asterisk-dən cari vəziyyət oxunmadı; heç nə dəyişdirilmədi.')
+
+    stamp = datetime.now(TZ).strftime('%Y%m%d-%H%M%S')
+    bdir = os.path.join(BACKUPS, 'adopt-' + stamp)
+    os.makedirs(bdir, mode=0o750, exist_ok=True)
+    os.makedirs(GEN_DIR, mode=0o750, exist_ok=True)
+    shutil.copy2(pj, bdir)
+    shutil.copy2(ex, bdir)
+    shutil.copy2(pj, pj + '_pre-smartsip_' + stamp)
+    shutil.copy2(ex, ex + '_pre-smartsip_' + stamp)
+
+    def restore():
+        shutil.copy2(os.path.join(bdir, 'pjsip.conf'), pj)
+        shutil.copy2(os.path.join(bdir, 'extensions.conf'), ex)
+        reload_asterisk()
+    try:
+        write_atomic(GEN_PJSIP, gen_p)
+        write_atomic(GEN_DIAL, gen_d)
+        for f, text in ((pj, new_pj), (ex, new_ex)):
+            st = os.stat(f)
+            with open(f, 'w', encoding='utf-8', newline='\n') as h:
+                h.write(text)
+            os.chmod(f, st.st_mode & 0o777)
+        for path in (STATE, BACKUPS, bdir, GEN_DIR, GEN_PJSIP, GEN_DIAL):
+            shutil.chown(path, 'asterisk', 'asterisk')
+        for f in os.listdir(bdir):
+            shutil.chown(os.path.join(bdir, f), 'asterisk', 'asterisk')
+        reload_asterisk()
+        time.sleep(3)
+        after, after_eps = snap(), eps()
+        diffs = []
+        if before_eps != after_eps:
+            diffs.append('endpoint siyahısı dəyişdi: %s' % sorted(set(before_eps) ^ set(after_eps)))
+        for e in before:
+            for kind, b, a in zip(('endpoint', 'auth', 'aor'), before[e], after[e]):
+                for k in sorted(set(b) | set(a)):
+                    if b.get(k) != a.get(k):
+                        diffs.append('%s %s.%s: %r -> %r' % (e, kind, k, b.get(k), a.get(k)))
+        if DIAL_CONTEXT not in cli('dialplan show ' + DIAL_CONTEXT):
+            diffs.append('dialplan konteksti yüklənmədi')
+        if diffs:
+            restore()
+            print('\nFƏRQ TAPILDI — bütün dəyişikliklər geri qaytarıldı:')
+            print('\n'.join('  ' + d for d in diffs[:40]))
+            raise SystemExit(1)
+    except SystemExit:
+        raise
+    except BaseException as e:
+        restore()
+        raise SystemExit('Xəta: %s — dəyişikliklər geri qaytarıldı.' % e)
+
+    migrate()
+    with closing(db()) as c:
+        t = now_s()
+        c.execute('BEGIN')
+        for r in rows:
+            c.execute('INSERT INTO extensions VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                      (r['ext'], r['name'], r['password'], r['auth_user'], r['auth_name'], r['aor_name'],
+                       r['endpoint_opts'], r['auth_opts'], r['aor_opts'], t, t))
+        c.execute("INSERT OR REPLACE INTO settings VALUES('default_profile', ?)", (json.dumps(profile),))
+        c.execute("INSERT OR REPLACE INTO settings VALUES('adopted', '1')")
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (t, 'adopt', '', '%d nömrə idxal olundu' % len(rows)))
+        c.execute('COMMIT')
+    os.chmod(DB, 0o600)
+    shutil.chown(DB, 'asterisk', 'asterisk')
+    print('\nHAZIRDIR: %d nömrənin hamısı əvvəlki ilə eynidir (%d parametr müqayisə olundu).'
+          % (len(rows), sum(len(x) for v in before.values() for x in v)))
+    print('Ehtiyat nüsxə: ' + bdir)
+
+
 # ---------------------------------------------------------------- HTTP
 
 class H(BaseHTTPRequestHandler):
@@ -427,14 +854,54 @@ class H(BaseHTTPRequestHandler):
                 self.send(200, diag())
             elif u.path == '/api/log':
                 self.send(200, tail_log(400))
+            elif u.path == '/api/audit':
+                self.send(200, audit_list())
+            elif re.fullmatch(r'/api/extensions/\d+', u.path):
+                self.send(200, ext_get(u.path.rsplit('/', 1)[1]))
             elif u.path.startswith('/rec/'):
                 self.recording(unquote(u.path[5:]), 'dl' in q)
             else:
                 self.send(404, 'Not found', 'text/plain')
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except UserError as e:
+            self.send(404, {'error': str(e)})
         except Exception as e:
             self.send(500, {'error': str(e)})
+
+    def write(self):
+        """Dəyişdirən sorğular: yalnız panelin öz JS-indən (xüsusi başlıq + eyni mənbə) qəbul olunur."""
+        if not self.allowed():
+            return
+        origin = self.headers.get('Origin')
+        if self.headers.get('X-SmartSIP') != '1' or (origin and urlparse(origin).netloc != self.headers.get('Host')):
+            return self.send(403, {'error': 'Sorğu rədd edildi.'})
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            data = json.loads(self.rfile.read(n).decode('utf-8')) if 0 < n <= 10000 else {}
+            if not isinstance(data, dict):
+                raise ValueError
+        except ValueError:
+            return self.send(400, {'error': 'Yanlış sorğu.'})
+        path = urlparse(self.path).path
+        m = re.fullmatch(r'/api/extensions/(\d+)', path)
+        try:
+            if self.command == 'POST' and path == '/api/extensions':
+                self.send(200, ext_create(data))
+            elif self.command == 'PUT' and m:
+                self.send(200, ext_update(m.group(1), data))
+            elif self.command == 'DELETE' and m:
+                self.send(200, ext_delete(m.group(1)))
+            else:
+                self.send(404, {'error': 'Tapılmadı.'})
+        except UserError as e:
+            self.send(400, {'error': str(e)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            self.send(500, {'error': str(e)})
+
+    do_POST = do_PUT = do_DELETE = write
 
     def recording(self, name, download):
         if not re.fullmatch(r'[\w.+\-]+\.wav', name) or name not in recordings().values():
@@ -530,6 +997,14 @@ dl{display:grid;grid-template-columns:190px 1fr;margin:0}dt,dd{padding:10px 18px
 pre{margin:0;padding:14px 18px;max-height:65vh;overflow:auto;font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 pre .E{color:var(--bad)}pre .W{color:var(--warn)}
 .more{padding:12px 18px;text-align:center;border-top:1px solid var(--line)}
+button.s{padding:4px 10px;font-size:12.5px}button.dng{color:var(--bad);border-color:var(--bad)}button:disabled{opacity:.55;cursor:default}
+.note{padding:13px 18px;background:var(--warnbg);border-bottom:1px solid var(--line)}.note code,dd code{font:12.5px ui-monospace,Consolas,monospace;background:var(--soft);padding:2px 6px;border-radius:5px;user-select:all}
+#modal{position:fixed;inset:0;background:rgba(10,14,20,.55);display:none;align-items:flex-start;justify-content:center;padding:8vh 16px;z-index:20;overflow:auto}#modal.on{display:flex}
+.dlg{background:var(--card);border:1px solid var(--line);border-radius:14px;width:100%;max-width:480px;box-shadow:0 20px 60px rgba(0,0,0,.3)}
+.dlg h2{margin:0;padding:15px 20px;font-size:16px;border-bottom:1px solid var(--line)}.dlg .bd{padding:16px 20px;display:flex;flex-direction:column;gap:13px}
+.dlg label{display:flex;flex-direction:column;gap:5px;font-size:12.5px;font-weight:600;color:var(--mut)}.dlg label input{font-weight:400}
+.dlg .row{display:flex;gap:8px}.dlg .row input{flex:1;min-width:0}.dlg .ft{display:flex;gap:8px;padding:14px 20px;border-top:1px solid var(--line)}.dlg .ft .sp{flex:1}
+.dlg .inf{background:var(--soft);border-radius:9px;padding:10px 13px;font-size:13px;line-height:1.7}.dlg .msg{color:var(--bad);font-size:13px;min-height:1em}
 @media(max-width:820px){body{flex-direction:column}aside{width:auto;height:auto;position:static;flex-direction:row;align-items:center}
 .brand{padding:10px 14px}nav{flex-direction:row;padding:6px}nav a span.l{display:none}.foot{display:none}header{padding:12px 16px}#page{padding:16px}
 dl{grid-template-columns:130px 1fr}}
@@ -543,6 +1018,7 @@ dl{grid-template-columns:130px 1fr}}
  <header><h1 id="title"></h1><span class="sp"></span><span id="pill"></span><small id="clock"></small></header>
  <div id="page"></div>
 </div>
+<div id="modal"></div>
 <script>
 const $=(s,r=document)=>r.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -559,6 +1035,32 @@ const ICON={home:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',users:'<c
 const svg=k=>`<svg viewBox="0 0 24 24">${ICON[k]}</svg>`;
 let S=null,D=null,cur=null,tick=0;
 async function get(u){const r=await fetch(u);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
+async function send(m,u,b){const r=await fetch(u,{method:m,headers:{'Content-Type':'application/json','X-SmartSIP':'1'},body:JSON.stringify(b||{})});
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'HTTP '+r.status);return d}
+const genPw=()=>{const a='abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789',v=crypto.getRandomValues(new Uint8Array(16));return Array.from(v,x=>a[x%a.length]).join('')};
+const closeDlg=()=>{$('#modal').className='';$('#modal').innerHTML=''};
+function dlg(html){const m=$('#modal');m.innerHTML='<div class="dlg">'+html+'</div>';m.className='on';m.onmousedown=e=>{if(e.target===m)closeDlg()};const i=$('input:not([readonly])',m);if(i)i.focus()}
+async function run(btn,fn){const m=$('#modal .msg');m.textContent='';const bs=[...document.querySelectorAll('#modal button')];bs.forEach(b=>b.disabled=true);const t=btn.textContent;btn.textContent='Tətbiq olunur…';
+ try{await fn();closeDlg();loadStatus()}catch(e){m.textContent=e.message;bs.forEach(b=>b.disabled=false);btn.textContent=t}}
+function extNew(){dlg(`<h2>Yeni daxili nömrə</h2><div class="bd">
+  <label>Nömrə<input id="f-ext" inputmode="numeric" maxlength="5" placeholder="məs. 206"></label>
+  <label>Ad<input id="f-name" maxlength="40" placeholder="məs. Qəbul otağı"></label>
+  <label>Parol<div class="row"><input id="f-pw" value="${genPw()}" autocomplete="off" spellcheck="false"><button type="button" id="f-gen">Yenisi</button></div></label>
+  <div class="msg"></div></div><div class="ft"><span class="sp"></span><button id="f-x">Ləğv et</button><button class="p" id="f-ok">Yarat</button></div>`);
+ $('#f-gen').onclick=()=>$('#f-pw').value=genPw();$('#f-x').onclick=closeDlg;
+ $('#f-ok').onclick=e=>run(e.target,()=>send('POST','/api/extensions',{ext:$('#f-ext').value.trim(),name:$('#f-name').value,password:$('#f-pw').value}))}
+async function extEdit(ext){let x;try{x=await get('/api/extensions/'+ext)}catch(e){return}
+ dlg(`<h2>Daxili nömrə ${esc(x.ext)}</h2><div class="bd">
+  <label>Ad<input id="f-name" maxlength="40" value="${esc(x.name)}" placeholder="${esc(x.name?'':((S&&S.phones.find(p=>p.ext===ext))||{}).name||'')}"></label>
+  <label>Parol<div class="row"><input id="f-pw" type="password" value="${esc(x.password)}" autocomplete="off" spellcheck="false"><button type="button" id="f-show">Göstər</button><button type="button" id="f-gen">Yenisi</button></div></label>
+  <div class="inf"><b>Telefonu qoşmaq üçün</b><br>Server: <code>${esc(x.server)}</code> &nbsp; Port: <code>${x.port}</code><br>İstifadəçi adı: <code>${esc(x.user)}</code> &nbsp; Parol: yuxarıdakı${x.webrtc?'<br>Bu nömrə brauzer (WebRTC) üçün qurulub.':''}</div>
+  <div class="m" style="font-size:12.5px">Parol dəyişəndə telefonda da yenisini yazmaq lazımdır. Son dəyişiklik: ${esc(x.updated)}</div>
+  <div class="msg"></div></div><div class="ft"><button class="dng" id="f-del">Sil</button><span class="sp"></span><button id="f-x">Bağla</button><button class="p" id="f-ok">Yadda saxla</button></div>`);
+ const pw=$('#f-pw');$('#f-show').onclick=e=>{pw.type=pw.type==='password'?'text':'password';e.target.textContent=pw.type==='password'?'Göstər':'Gizlət'};
+ $('#f-gen').onclick=()=>{pw.value=genPw();pw.type='text';$('#f-show').textContent='Gizlət'};$('#f-x').onclick=closeDlg;
+ $('#f-ok').onclick=e=>run(e.target,()=>send('PUT','/api/extensions/'+ext,{name:$('#f-name').value,password:pw.value}));
+ $('#f-del').onclick=e=>{if(e.target.dataset.sure)return run(e.target,()=>send('DELETE','/api/extensions/'+ext));e.target.dataset.sure=1;e.target.textContent='Bəli, '+ext+' silinsin';e.target.className='dng p';e.target.style.background='var(--bad)'}}
+addEventListener('keydown',e=>{if(e.key==='Escape')closeDlg()});
 
 const PAGES={
  dash:{title:'İcmal',icon:'home',html:`
@@ -593,16 +1095,17 @@ const PAGES={
     $('#t-today').textContent=a.total;$('#t-today-s').textContent=a.total?b.total+' cavablandı':'zəng olmayıb'}catch(e){}}
  },
  ext:{title:'Daxili nömrələr',icon:'users',html:`
-  <div class="card"><div class="bar"><input id="xq" placeholder="Nömrə və ya ad" size="22">
+  <div class="card"><div class="note" id="xnote" hidden>Nömrələrin idarəsi hələ aktiv deyil. Mövcud nömrələri SmartSIP-ə keçirmək üçün serverdə bir dəfə icra edin: <code>sudo python3 /opt/smartsip/smartsip.py adopt</code> (əvvəlcə nə dəyişəcəyini görmək üçün sonuna <code>--dry-run</code> əlavə edin).</div>
+   <div class="bar"><input id="xq" placeholder="Nömrə və ya ad" size="22">
    <select id="xs"><option value="">Hamısı</option><option value="on">Yalnız qoşulu</option><option value="off">Yalnız oflayn</option></select>
-   <span class="sp" style="flex:1"></span><small class="m" id="xn"></small></div>
+   <span class="sp" style="flex:1"></span><small class="m" id="xn"></small><button class="p" id="xadd" hidden>+ Yeni nömrə</button></div>
    <div class="scroll"><table id="xt"></table></div></div>`,
-  enter(){$('#xq').oninput=$('#xs').onchange=()=>this.update()},
+  enter(){$('#xq').oninput=$('#xs').onchange=()=>this.update();$('#xadd').onclick=extNew;$('#xt').onclick=e=>{const b=e.target.closest('button[data-ext]');if(b)extEdit(b.dataset.ext)}},
   update(){
    if(!S)return;const q=$('#xq').value.trim().toLowerCase(),f=$('#xs').value;
    const rows=S.phones.filter(p=>(!q||(p.ext+' '+p.name).toLowerCase().includes(q))&&(!f||(f==='on')===(p.state!=='Unavailable')));
-   $('#xn').textContent=rows.length+' nömrə';
-   $('#xt').innerHTML='<thead><tr><th>Nömrə</th><th>Ad</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>'}
+   $('#xn').textContent=rows.length+' nömrə';$('#xnote').hidden=S.managed;$('#xadd').hidden=!S.managed;
+   $('#xt').innerHTML='<thead><tr><th>Nömrə</th><th>Ad</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th><th></th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td><td>${p.managed?`<button class="s" data-ext="${esc(p.ext)}">Ayarlar</button>`:''}</td></tr>`).join('')||'<tr><td colspan="7" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>'}
  },
  trunk:{title:'Xarici xətlər',icon:'link',html:`
   <div class="card"><h2>Qeydiyyatlar</h2><div class="scroll"><table id="rt"></table></div></div>
@@ -684,4 +1187,13 @@ setInterval(loadStatus,5000);setInterval(loadDiag,60000);
 """
 
 if __name__ == '__main__':
-    ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
+    if len(sys.argv) > 1 and sys.argv[1] == 'adopt':
+        adopt('--dry-run' in sys.argv)
+    elif len(sys.argv) > 1:
+        raise SystemExit('İstifadə: smartsip.py [adopt [--dry-run [--preview QOVLUQ]]]')
+    else:
+        if not PASS:
+            raise SystemExit('SMARTSIP_PASSWORD təyin edilməyib (bax: .env.example)')
+        if os.path.exists(DB):
+            migrate()
+        ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
