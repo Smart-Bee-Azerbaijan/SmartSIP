@@ -4,17 +4,21 @@ A lightweight web admin for [Asterisk](https://www.asterisk.org/) PBX on small b
 
 The goal: take a bare Debian / Raspberry Pi OS machine to a working office PBX — install, configure, monitor and troubleshoot — entirely from a browser, without hand-editing `pjsip.conf`.
 
-> Status: **v0.1 — read-only monitoring.** Configuration features are on the roadmap below and not implemented yet.
+> Status: **v0.1 — read-only admin panel.** It monitors and diagnoses; changing configuration is on the roadmap below and not implemented yet.
 > The interface is currently in Azerbaijani.
 
 ## What works today (v0.1)
+
+A sidebar admin panel with these pages:
 
 - **Trunk status** — every outbound registration and whether it is up.
 - **Extensions** — state of each endpoint, the device IP and round-trip time.
 - **Live calls** — who is talking to whom, and for how long.
 - **Call history** — search and filter the CDR by number, name, direction, result and date.
 - **Recordings** — play or download call recordings in the browser.
-- **Asterisk log** — the latest lines of the Asterisk message log.
+- **Diagnostics** — one-click health check: Asterisk service, trunk registration, network path to the provider's SIP server, gateway, internet, DNS, time sync, power, temperature, disk and memory — each with a plain-language hint when something is wrong.
+- **System** — device model, OS, Asterisk version, IP addresses, load, memory and disk.
+- **Asterisk log** — the latest lines of the Asterisk message log, filterable by text and level.
 
 It never writes to Asterisk: it runs a fixed set of `asterisk -rx "… show …"` commands and reads the CDR, recording and log files.
 
@@ -62,14 +66,18 @@ SmartSIP serves plain HTTP with Basic authentication. Keep it on a trusted LAN: 
 
 | Version | Scope |
 |---|---|
-| 0.1 | Monitoring: trunks, extensions, live calls, call history, recordings, log ✅ |
+| 0.1 | Read-only admin panel: trunks, extensions, live calls, call history, recordings, diagnostics, system, log ✅ |
 | 0.2 | **Extensions** — create, edit, delete, reset passwords; every change backed up, validated and reloaded, with one-click rollback |
 | 0.3 | **Trunks and call routing** — SIP trunks, inbound routes (DID → extension / group / IVR), outbound rules, ring groups, IVR menus, recording policy |
-| 0.4 | **Diagnostics** — trunk reachability (ping, route, ARP), SIP trace, NAT check, failed-login report, power / disk / temperature health |
+| 0.4 | **Deeper diagnostics** — route and ARP trace to the provider, SIP trace, NAT check, failed-login report |
 | 0.5 | **System** — network and IP settings, hostname, time zone, TLS certificates, firewall, backup and restore |
 | 0.6 | **Installer** — bare OS to working PBX: installs or builds Asterisk, applies a sane default configuration, first-run wizard |
 | 0.7 | **Kubernetes** — container image and Helm chart to deploy Asterisk + SmartSIP on a cluster (host networking for SIP/RTP, persistent config and recordings) |
 | later | Browser softphone (WebRTC), REST API, roles, English and Russian UI |
+
+## Built on Asterisk
+
+SmartSIP is a management layer for [Asterisk](https://www.asterisk.org/), the open-source communications toolkit ([source on GitHub](https://github.com/asterisk/asterisk)). SmartSIP does not include or modify Asterisk; it talks to an Asterisk you install separately. Asterisk is a registered trademark of Sangoma Technologies; this project is independent and not affiliated with or endorsed by Sangoma.
 
 ## License
 

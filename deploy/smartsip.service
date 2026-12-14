@@ -11,6 +11,9 @@ EnvironmentFile=/opt/smartsip/.env
 ExecStart=/usr/bin/python3 -B /opt/smartsip/smartsip.py
 Restart=on-failure
 RestartSec=5
+# Diagnostics use ping; CAP_NET_RAW lets it work without setuid under NoNewPrivileges.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
