@@ -7,11 +7,12 @@ The goal: take a bare Debian / Raspberry Pi OS machine to a working office PBX �
 > Status: **v0.1 — read-only admin panel.** It monitors and diagnoses; changing configuration is on the roadmap below and not implemented yet.
 > The interface is currently in Azerbaijani.
 
-## What works today (v0.2)
+## What works today (v0.3)
 
 A sidebar admin panel with these pages:
 
-- **Trunk status** — every outbound registration and whether it is up.
+- **Trunks** — every SIP trunk and whether its registration is up; **add, edit and delete trunks** (server, proxy, number, credentials, transport, registration on/off).
+- **Call routing** — **inbound routes** (which extensions ring for each external number; several extensions ring together) and **outbound rules** (dial pattern → strip digits → prepend prefix → trunk), with calls recorded from the start.
 - **Extensions** — state of each endpoint, the device IP and round-trip time; **create, rename, change the password of, and delete extensions** from the browser, with the settings a phone needs shown next to each one.
 - **Live calls** — who is talking to whom, and for how long.
 - **Call history** — search and filter the CDR by number, name, direction, result and date.
@@ -20,11 +21,11 @@ A sidebar admin panel with these pages:
 - **System** — device model, OS, Asterisk version, IP addresses, load, memory and disk.
 - **Asterisk log** — the latest lines of the Asterisk message log, filterable by text and level.
 
-### How extension management works
+### How management works
 
-SmartSIP keeps extensions in its own SQLite database (`/var/lib/smartsip/smartsip.db`) and generates Asterisk configuration from it into `/etc/asterisk/smartsip/`. Your `pjsip.conf` and `extensions.conf` only `#include` those files; trunks, transports and the rest of your dialplan stay yours.
+SmartSIP keeps extensions, trunks and routing rules in its own SQLite database (`/var/lib/smartsip/smartsip.db`) and generates Asterisk configuration from it into `/etc/asterisk/smartsip/`. Your `pjsip.conf` and `extensions.conf` only `#include` those files; global settings, transports and anything else in your dialplan (IVR, custom contexts) stay yours.
 
-Management is off until you hand your existing extensions over, once:
+Management is off until you hand your existing configuration over, once:
 
 ```sh
 sudo python3 /opt/smartsip/smartsip.py adopt --dry-run   # shows what would change, touches nothing
@@ -32,6 +33,8 @@ sudo python3 /opt/smartsip/smartsip.py adopt
 ```
 
 `adopt` backs up both files, imports every numeric endpoint with its auth and AOR (options are kept verbatim), replaces those sections with an `#include`, reloads Asterisk, and then compares every parameter of every imported endpoint, auth and AOR with what Asterisk reported before. If anything differs, it restores the backup and reloads again. Extensions with an unusual layout are left where they are.
+
+The same command then does the same for trunks and routing: each trunk (endpoint, identify, auth, AOR, registration and any extra sections with the same name) is imported only if SmartSIP can rebuild exactly the same options from its form fields; simple inbound rules (number → `Dial` an extension) and outbound rules (`Set` the number → `Dial` through a trunk) are imported, everything else in those contexts is left in place. Run `adopt` again after upgrading from 0.2 to hand over trunks and routing.
 
 After that, each change made in the panel is written to the database, the include files are regenerated (the previous ones are kept under `/var/lib/smartsip/backups/`), Asterisk is reloaded and the result is checked; if Asterisk does not accept it, the previous files and database state are restored. Every change is recorded in an audit table.
 
@@ -87,7 +90,8 @@ SmartSIP serves plain HTTP with Basic authentication. Keep it on a trusted LAN: 
 |---|---|
 | 0.1 | Read-only admin panel: trunks, extensions, live calls, call history, recordings, diagnostics, system, log ✅ |
 | 0.2 | **Extensions** — own database, generated config, create / edit / delete / reset passwords; every change backed up, validated and reloaded, with automatic rollback ✅ |
-| 0.3 | **Trunks and call routing** — SIP trunks, inbound routes (DID → extension / group / IVR), outbound rules, ring groups, IVR menus, recording policy |
+| 0.3 | **Trunks and call routing** — SIP trunks, inbound routes (number → one or several extensions), outbound rules ✅ |
+| 0.3.x | Ring groups with strategies, IVR menus, time conditions, recording policy |
 | 0.4 | **Deeper diagnostics** — route and ARP trace to the provider, SIP trace, NAT check, failed-login report |
 | 0.5 | **System** — network and IP settings, hostname, time zone, TLS certificates, firewall, backup and restore |
 | 0.6 | **Installer** — bare OS to working PBX: installs or builds Asterisk, applies a sane default configuration, first-run wizard |

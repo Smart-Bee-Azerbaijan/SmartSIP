@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 
 
 def env(name, default=None):
@@ -189,7 +189,7 @@ def status():
                 chans.append({'chan': p[0], 'exten': p[2], 'state': p[4], 'app': p[5], 'cid': p[7],
                               'dur': int(p[11]) if p[11].isdigit() else 0})
         return {'regs': regs, 'phones': phones, 'channels': chans,
-                'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION, 'managed': managed()}
+                'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION, 'managed': managed(), 'routing': routing_managed()}
     return cached('status', 3, read)
 
 
@@ -461,8 +461,11 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def reload_asterisk():
+def reload_asterisk(trunks=False):
     cli('module reload res_pjsip.so')
+    if trunks:
+        cli('module reload res_pjsip_endpoint_identifier_ip.so')
+        cli('module reload res_pjsip_outbound_registration.so')
     cli('dialplan reload')
 
 
@@ -481,43 +484,18 @@ def wait_endpoint(ext, should_exist):
 def backup_generated(label):
     d = os.path.join(BACKUPS, datetime.now(TZ).strftime('%Y%m%d-%H%M%S') + '-' + label)
     os.makedirs(d, mode=0o750, exist_ok=True)
-    for f in (GEN_PJSIP, GEN_DIAL):
-        if os.path.exists(f):
-            shutil.copy2(f, d)
+    for f in os.listdir(GEN_DIR):
+        if f.endswith('.conf'):
+            shutil.copy2(os.path.join(GEN_DIR, f), d)
     old = sorted(x for x in os.listdir(BACKUPS) if not x.startswith('adopt'))
     for x in old[:-50]:
         shutil.rmtree(os.path.join(BACKUPS, x), ignore_errors=True)
 
 
 def change(action, ext, mutate, detail=''):
-    """Bazanı dəyişir, konfiqurasiyanı yenidən yaradır, Asterisk-i yeniləyir və nəticəni yoxlayır.
-    Asterisk dəyişikliyi qəbul etməsə, fayllar və baza əvvəlki vəziyyətə qaytarılır."""
     if not managed():
         raise UserError('Nömrələrin idarəsi aktiv deyil.')
-    with _apply_lock, closing(db()) as c:
-        c.execute('BEGIN IMMEDIATE')
-        try:
-            mutate(c)
-            new_p, new_d = render(c.execute('SELECT * FROM extensions').fetchall())
-            old_p, old_d = read_file(GEN_PJSIP) + '\n', read_file(GEN_DIAL) + '\n'
-            backup_generated(action + '-' + ext)
-            write_atomic(GEN_PJSIP, new_p)
-            write_atomic(GEN_DIAL, new_d)
-            reload_asterisk()
-            if not wait_endpoint(ext, action != 'delete'):
-                write_atomic(GEN_PJSIP, old_p)
-                write_atomic(GEN_DIAL, old_d)
-                reload_asterisk()
-                raise UserError('Asterisk dəyişikliyi qəbul etmədi; əvvəlki vəziyyət bərpa olundu.')
-            c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), action, ext, detail))
-            c.execute('COMMIT')
-        except BaseException:
-            if c.in_transaction:
-                c.execute('ROLLBACK')
-            raise
-    with _lock:
-        for k in ('status', 'ext_names', 'diag'):
-            _cache.pop(k, None)
+    apply_change(action, ext, mutate, lambda: endpoint_exists(ext) == (action != 'delete'), detail)
 
 
 def clean_name(v):
@@ -582,7 +560,14 @@ def ext_update(ext, data):
 
 def ext_delete(ext):
     ext_get(ext)
-    change('delete', ext, lambda c: c.execute('DELETE FROM extensions WHERE ext=?', (ext,)))
+    def mutate(c):
+        if setting(c, 'adopted_routing') == '1':
+            used = [', '.join(json.loads(r['numbers'])) for r in c.execute('SELECT numbers, dest FROM inbound_routes').fetchall()
+                    if ext in json.loads(r['dest'])]
+            if used:
+                raise UserError('Bu nömrəyə gələn zəng yönləndirilir (%s). Əvvəlcə yönləndirməni dəyişin.' % '; '.join(used))
+        c.execute('DELETE FROM extensions WHERE ext=?', (ext,))
+    change('delete', ext, mutate)
     return {'deleted': ext}
 
 
@@ -608,7 +593,7 @@ def parse_conf(text):
             continue
         if cur is None:
             continue
-        s = l.split(';', 1)[0].strip()
+        s = re.split(r'(?<!\\);', l, 1)[0].strip()
         if not s or s.startswith('#') or '=' not in s:
             continue
         k, v = (x.strip() for x in s.split('=', 1))
@@ -629,8 +614,6 @@ def cli_params(cmd):
 
 def adopt(dry_run):
     pj, ex = os.path.join(AST_ETC, 'pjsip.conf'), os.path.join(AST_ETC, 'extensions.conf')
-    if os.path.exists(DB) and managed():
-        raise SystemExit('Artıq aktivdir: nömrələr SmartSIP tərəfindən idarə olunur.')
     if not dry_run and os.geteuid() != 0:
         raise SystemExit('root kimi icra edin: sudo python3 smartsip.py adopt')
     pj_text, ex_text = open(pj, encoding='utf-8').read(), open(ex, encoding='utf-8').read()
@@ -785,6 +768,648 @@ def adopt(dry_run):
     print('Ehtiyat nüsxə: ' + bdir)
 
 
+# ---------------------------------------------------------------- xarici xətlər və zəng yönləndirməsi
+
+GEN_TRUNKS = os.path.join(GEN_DIR, 'pjsip_trunks.conf')
+GEN_IN = os.path.join(GEN_DIR, 'inbound.conf')
+GEN_OUT = os.path.join(GEN_DIR, 'outbound.conf')
+GEN_HEAD = '; SmartSIP tərəfindən yaradılıb. Əl ilə dəyişməyin: növbəti dəyişiklikdə üstündən yazılacaq.\n'
+MARK_IN, MARK_OUT = 'SmartSIP inbound:', 'SmartSIP outbound:'
+TRUNK_RE = re.compile(r'[a-z][a-z0-9-]{1,30}')
+HOST_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,98}[A-Za-z0-9])?')
+PROXY_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]{0,98}[A-Za-z0-9])?(?::\d{1,5})?')
+NUM_RE = re.compile(r'\+?\d{3,20}')
+SIPUSER_RE = re.compile(r'[A-Za-z0-9+@._-]{1,100}')
+PATTERN_RE = re.compile(r'_[0-9XZN.!+\[\]-]{1,30}|\+?\d{1,20}')
+FALLBACK_TRUNK = {
+    'endpoint': [['disallow', 'all'], ['allow', 'alaw,ulaw'], ['direct_media', 'no'], ['force_rport', 'yes'],
+                 ['rtp_symmetric', 'yes'], ['rewrite_contact', 'yes']],
+    'identify': [], 'auth': [['auth_type', 'userpass']], 'aor': [],
+    'registration': [['retry_interval', '60'], ['forbidden_retry_interval', '600'], ['expiration', '3600']],
+    'sections': []}
+
+
+def routing_managed():
+    def read():
+        if not managed():
+            return False
+        try:
+            with closing(db()) as c:
+                r = c.execute("SELECT value FROM settings WHERE key='adopted_routing'").fetchone()
+                return bool(r and r[0] == '1')
+        except sqlite3.Error:
+            return False
+    return cached('routing', 5, read)
+
+
+def setting(c, key, default=''):
+    r = c.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+    return r[0] if r else default
+
+
+def read_raw(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def trunk_sections(t):
+    """Xəttin sahələrindən pjsip bölmələrini qurur: [(növ, [[açar, dəyər], ...]), ...]."""
+    x = json.loads(t['extra'])
+    name, server, proxy = t['name'], t['server'], t['proxy']
+    host = proxy or server
+    tr = [['transport', t['transport']]] if t['transport'] else []
+    px = [['outbound_proxy', 'sip:%s\\;lr' % proxy]] if proxy else []
+    out = [('endpoint', tr + x['endpoint'] + [['outbound_auth', name], ['aors', name],
+                                               ['from_domain', server], ['from_user', t['number']]]),
+           ('identify', [['endpoint', name], ['match', host.rsplit(':', 1)[0] if ':' in host else host]] + x['identify']),
+           ('auth', x['auth'] + [['username', t['username']], ['password', t['password']]]),
+           ('aor', [['contact', 'sip:' + host]] + px + x['aor'])]
+    if t['register']:
+        out.append(('registration', [['outbound_auth', name], ['server_uri', 'sip:' + server],
+                                     ['client_uri', 'sip:%s@%s' % (t['number'], server)]] + tr + px + x['registration']))
+    return out + [(s['type'], s['opts']) for s in x['sections']]
+
+
+def trunk_from_sections(name, secs):
+    """Əl ilə yazılmış bölmələri xətt sahələrinə çevirir; quruluş standart deyilsə None qaytarır."""
+    by = {}
+    for s in secs:
+        by.setdefault(s['type'], []).append(s)
+    if any(len(by.get(k, [])) != 1 for k in ('endpoint', 'auth', 'aor', 'identify')) or len(by.get('registration', [])) > 1 \
+            or any(s['tpl'] or s['semi'] for s in secs):
+        return None
+    take = lambda s, keys: ({k: v for k, v in s['opts'] if k in keys}, [o for o in s['opts'] if o[0] not in keys])
+    ep, ep_x = take(by['endpoint'][0], ('transport', 'outbound_auth', 'aors', 'from_domain', 'from_user'))
+    idn, idn_x = take(by['identify'][0], ('endpoint', 'match'))
+    au, au_x = take(by['auth'][0], ('username', 'password'))
+    ao, ao_x = take(by['aor'][0], ('contact', 'outbound_proxy'))
+    reg = by.get('registration')
+    rg, rg_x = take(reg[0], ('outbound_auth', 'server_uri', 'client_uri', 'transport', 'outbound_proxy')) if reg else ({}, [])
+    m = re.fullmatch(r'sip:(.+)\\;lr', ao.get('outbound_proxy', ''))
+    proxy = m.group(1) if m else ''
+    server = ep.get('from_domain') or rg.get('server_uri', '')[4:]
+    number = ep.get('from_user') or rg.get('client_uri', '')[4:].split('@')[0]
+    if 'username' not in au or 'password' not in au or not server or not number or ('outbound_proxy' in ao) != bool(proxy):
+        return None
+    t = {'name': name, 'server': server, 'proxy': proxy, 'number': number, 'username': au['username'],
+         'password': au['password'], 'transport': ep.get('transport', ''), 'register': 1 if reg else 0,
+         'extra': json.dumps({'endpoint': ep_x, 'identify': idn_x, 'auth': au_x, 'aor': ao_x, 'registration': rg_x,
+                              'sections': [{'type': s['type'], 'opts': s['opts']} for s in secs
+                                           if s['type'] not in ('endpoint', 'identify', 'auth', 'aor', 'registration')]})}
+    # Təhlükəsizlik yoxlaması: sahələrdən qurulan bölmələr orijinalla eyni seçimləri verməlidir.
+    norm = lambda pairs: sorted((ty, sorted(Counter(tuple(o) for o in opts).items())) for ty, opts in pairs)
+    return t if norm(trunk_sections(t)) == norm((s['type'], s['opts']) for s in secs) else None
+
+
+def render_routing(c):
+    p = [GEN_HEAD]
+    for t in c.execute('SELECT * FROM trunks ORDER BY name').fetchall():
+        for ty, opts in trunk_sections(t):
+            p += ['[%s]' % t['name'], 'type=' + ty] + ['%s=%s' % (k, v) for k, v in opts] + ['']
+    i, n_in = [GEN_HEAD], 0
+    for r in c.execute('SELECT * FROM inbound_routes ORDER BY id').fetchall():
+        dest = json.loads(r['dest'])
+        for num in json.loads(r['numbers']):
+            n_in += 1
+            i += ['exten => %s,1,NoOp(%s ${CALLERID(num)} -> %s)' % (num, MARK_IN, '+'.join(dest)),
+                  ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % dest[0],
+                  ' same => n,Dial(%s,%d)' % ('&'.join('PJSIP/' + e for e in dest), r['timeout']),
+                  ' same => n,Hangup()', '']
+    o, n_out = [GEN_HEAD], 0
+    for r in c.execute('SELECT * FROM outbound_rules ORDER BY position, id').fetchall():
+        n_out += 1
+        o += ['exten => %s,1,NoOp(%s ${EXTEN})' % (r['pattern'], MARK_OUT),
+              ' same => n,Set(CALLEDNUM=%s${EXTEN:%d})' % (r['prepend'], r['strip']),
+              ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${CALLEDNUM}.wav)',
+              ' same => n,Dial(PJSIP/${CALLEDNUM}@%s,%d)' % (r['trunk'], r['timeout']),
+              ' same => n,Hangup()', '']
+    return '\n'.join(p), '\n'.join(i), '\n'.join(o), n_in, n_out
+
+
+def wait_for(fn):
+    for _ in range(12):
+        if fn():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def apply_change(action, target, mutate, verify, detail='', trunks=False):
+    """Bazanı dəyişir, bütün yaradılan faylları yeniləyir, Asterisk-i yeniləyir və nəticəni yoxlayır.
+    Asterisk dəyişikliyi qəbul etməsə, fayllar və baza əvvəlki vəziyyətə qaytarılır."""
+    with _apply_lock, closing(db()) as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            mutate(c)
+            files = dict(zip((GEN_PJSIP, GEN_DIAL), render(c.execute('SELECT * FROM extensions').fetchall())))
+            expect = lambda: True
+            if setting(c, 'adopted_routing') == '1':
+                files[GEN_TRUNKS], files[GEN_IN], files[GEN_OUT], n_in, n_out = render_routing(c)
+                cin, cout = setting(c, 'inbound_context', 'incoming'), setting(c, 'outbound_context', 'internal')
+                expect = lambda: cli('dialplan show ' + cin).count(MARK_IN) == n_in and cli('dialplan show ' + cout).count(MARK_OUT) == n_out
+            old = {p: read_raw(p) for p in files}
+            backup_generated(action + '-' + re.sub(r'[^\w+.-]', '_', target))
+            for p, text in files.items():
+                write_atomic(p, text)
+            reload_asterisk(trunks)
+            if not wait_for(lambda: verify() and expect()):
+                for p, text in old.items():
+                    write_atomic(p, text or '')
+                reload_asterisk(trunks)
+                raise UserError('Asterisk dəyişikliyi qəbul etmədi; əvvəlki vəziyyət bərpa olundu.')
+            c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), action, target, detail))
+            c.execute('COMMIT')
+        except BaseException:
+            if c.in_transaction:
+                c.execute('ROLLBACK')
+            raise
+    with _lock:
+        for k in ('status', 'ext_names', 'diag'):
+            _cache.pop(k, None)
+
+
+def need_routing():
+    if not routing_managed():
+        raise UserError('Xətlərin və yönləndirmənin idarəsi aktiv deyil.')
+
+
+def transports():
+    return re.findall(r'^\s*Transport:\s+(\S+)\s+(?:udp|tcp|tls|ws|wss)\b', cli('pjsip show transports'), re.M)
+
+
+def clean_int(v, lo, hi, what):
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = lo - 1
+    if not lo <= n <= hi:
+        raise UserError('%s %d–%d arasında olmalıdır.' % (what, lo, hi))
+    return n
+
+
+def trunk_public(r, secret=False):
+    d = {k: r[k] for k in ('name', 'server', 'proxy', 'number', 'username', 'transport', 'created', 'updated')}
+    d['register'] = bool(r['register'])
+    if secret:
+        d['password'] = r['password']
+    return d
+
+
+def trunk_list():
+    if not routing_managed():
+        return {'managed': False, 'trunks': [], 'transports': []}
+    with closing(db()) as c:
+        return {'managed': True, 'trunks': [trunk_public(r) for r in c.execute('SELECT * FROM trunks ORDER BY name')],
+                'transports': transports()}
+
+
+def trunk_get(name):
+    need_routing()
+    with closing(db()) as c:
+        r = c.execute('SELECT * FROM trunks WHERE name=?', (name,)).fetchone()
+    if not r:
+        raise UserError('Xətt tapılmadı.')
+    return trunk_public(r, True)
+
+
+def trunk_clean(data, cur=None):
+    g = lambda k: str(data[k]).strip() if k in data and data[k] is not None else (cur[k] if cur else '')
+    f = {'server': g('server'), 'proxy': g('proxy'), 'number': g('number'), 'username': g('username'),
+         'password': g('password'), 'transport': g('transport'),
+         'register': (1 if data['register'] else 0) if 'register' in data else (int(cur['register']) if cur else 1)}
+    if not HOST_RE.fullmatch(f['server']):
+        raise UserError('Server ünvanı yanlışdır (məs. sip.provayder.az).')
+    if f['proxy'] and not PROXY_RE.fullmatch(f['proxy']):
+        raise UserError('Proksi ünvanı yanlışdır (məs. 10.0.0.1:5060).')
+    if not NUM_RE.fullmatch(f['number']):
+        raise UserError('Nömrə yalnız rəqəmlərdən ibarət olmalıdır (əvvəlində + ola bilər).')
+    f['username'] = f['username'] or '%s@%s' % (f['number'], f['server'])
+    if not SIPUSER_RE.fullmatch(f['username']):
+        raise UserError('İstifadəçi adında yalnız hərf, rəqəm və + @ . _ - ola bilər.')
+    pw = f['password']
+    if not (cur and pw == cur['password']) and not (4 <= len(pw) <= 128 and all(32 < ord(ch) < 127 and ch not in ';\\' for ch in pw)):
+        raise UserError('Parol 4–128 simvol olmalı, boşluq, ; və \\ olmamalıdır.')
+    if f['transport'] and not (cur and f['transport'] == cur['transport']) and f['transport'] not in transports():
+        raise UserError('Belə transport yoxdur.')
+    return f
+
+
+def trunk_create(data):
+    need_routing()
+    name = str(data.get('name', '')).strip().lower()
+    if not TRUNK_RE.fullmatch(name):
+        raise UserError('Ad kiçik latın hərfi ilə başlamalı, yalnız hərf, rəqəm və - olmalıdır (2–31 simvol).')
+    f = trunk_clean(data)
+    if endpoint_exists(name):
+        raise UserError('%s adlı xətt və ya nömrə artıq mövcuddur.' % name)
+
+    def mutate(c):
+        if c.execute('SELECT 1 FROM trunks WHERE name=?', (name,)).fetchone():
+            raise UserError('%s adlı xətt artıq mövcuddur.' % name)
+        row = setting(c, 'trunk_profile')
+        prof = json.loads(row) if row else dict(
+            FALLBACK_TRUNK, endpoint=[['context', setting(c, 'inbound_context', 'incoming')]] + FALLBACK_TRUNK['endpoint'])
+        t = now_s()
+        c.execute('INSERT INTO trunks VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                  (name, f['server'], f['proxy'], f['number'], f['username'], f['password'], f['transport'],
+                   f['register'], json.dumps(prof), t, t))
+    apply_change('trunk-create', name, mutate, lambda: endpoint_exists(name), f['server'], True)
+    return trunk_get(name)
+
+
+def trunk_update(name, data):
+    cur = trunk_get(name)
+    f = trunk_clean(data, cur)
+    what = [k for k in f if f[k] != (int(cur[k]) if k == 'register' else cur[k])]
+    if not what:
+        return cur
+
+    def mutate(c):
+        x = json.loads(c.execute('SELECT extra FROM trunks WHERE name=?', (name,)).fetchone()[0])
+        if 'password' in what:   # köhnə parolun hazır heşi artıq yararsızdır
+            x['auth'] = [o for o in x['auth'] if o[0] != 'md5_cred']
+        c.execute('UPDATE trunks SET server=?, proxy=?, number=?, username=?, password=?, transport=?, register=?, extra=?, updated=? WHERE name=?',
+                  (f['server'], f['proxy'], f['number'], f['username'], f['password'], f['transport'], f['register'],
+                   json.dumps(x), now_s(), name))
+    apply_change('trunk-update', name, mutate, lambda: endpoint_exists(name),
+                 ', '.join('parol' if k == 'password' else k for k in what), True)
+    return trunk_get(name)
+
+
+def trunk_delete(name):
+    trunk_get(name)
+
+    def mutate(c):
+        used = [r['pattern'] for r in c.execute('SELECT pattern FROM outbound_rules WHERE trunk=?', (name,))]
+        if used:
+            raise UserError('Bu xətt gedən zəng qaydasında istifadə olunur (%s). Əvvəlcə qaydanı dəyişin.' % ', '.join(used))
+        c.execute('DELETE FROM trunks WHERE name=?', (name,))
+    apply_change('trunk-delete', name, mutate, lambda: not endpoint_exists(name), '', True)
+    return {'deleted': name}
+
+
+def routes_get():
+    if not routing_managed():
+        return {'managed': False, 'inbound': [], 'outbound': [], 'trunks': [], 'exts': []}
+    with closing(db()) as c:
+        return {'managed': True,
+                'inbound': [{'id': r['id'], 'numbers': json.loads(r['numbers']), 'dest': json.loads(r['dest']), 'timeout': r['timeout']}
+                            for r in c.execute('SELECT * FROM inbound_routes ORDER BY id')],
+                'outbound': [{k: r[k] for k in ('id', 'name', 'pattern', 'strip', 'prepend', 'trunk', 'timeout')}
+                             for r in c.execute('SELECT * FROM outbound_rules ORDER BY position, id')],
+                'trunks': [r['name'] for r in c.execute('SELECT name FROM trunks ORDER BY name')],
+                'exts': [{'ext': r['ext'], 'name': r['name']} for r in c.execute('SELECT ext, name FROM extensions ORDER BY CAST(ext AS INTEGER)')]}
+
+
+def as_list(v):
+    items = v if isinstance(v, list) else re.split(r'[,\s]+', str(v or ''))
+    out = []
+    for x in (str(i).strip() for i in items):
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def inbound_save(rid, data):
+    need_routing()
+    nums, dest = as_list(data.get('numbers')), as_list(data.get('dest'))
+    timeout = clean_int(data.get('timeout', 30), 5, 300, 'Gözləmə müddəti')
+    if not nums or len(nums) > 10 or any(not NUM_RE.fullmatch(n) for n in nums):
+        raise UserError('Ən azı bir nömrə yazın; nömrə yalnız rəqəmlərdən ibarət olmalıdır (əvvəlində + ola bilər).')
+    if not dest or len(dest) > 10:
+        raise UserError('Zəngin gedəcəyi ən azı bir daxili nömrə yazın (ən çoxu 10).')
+
+    def mutate(c):
+        known = {r['ext'] for r in c.execute('SELECT ext FROM extensions')}
+        bad = [e for e in dest if e not in known]
+        if bad:
+            raise UserError('Belə daxili nömrə yoxdur: ' + ', '.join(bad))
+        for r in c.execute('SELECT id, numbers FROM inbound_routes').fetchall():
+            dup = set(json.loads(r['numbers'])) & set(nums)
+            if dup and r['id'] != rid:
+                raise UserError('Bu nömrə artıq başqa qaydada var: ' + ', '.join(sorted(dup)))
+        t = now_s()
+        if rid is None:
+            c.execute('INSERT INTO inbound_routes(numbers, dest, timeout, created, updated) VALUES(?,?,?,?,?)',
+                      (json.dumps(nums), json.dumps(dest), timeout, t, t))
+        elif c.execute('UPDATE inbound_routes SET numbers=?, dest=?, timeout=?, updated=? WHERE id=?',
+                       (json.dumps(nums), json.dumps(dest), timeout, t, rid)).rowcount != 1:
+            raise UserError('Qayda tapılmadı.')
+    apply_change('inbound-' + ('create' if rid is None else 'update'), nums[0], mutate, lambda: True,
+                 '%s -> %s' % (', '.join(nums), ', '.join(dest)))
+    return routes_get()
+
+
+def outbound_save(rid, data):
+    need_routing()
+    name, pattern = clean_name(data.get('name')), str(data.get('pattern', '')).strip()
+    prepend, trunk = str(data.get('prepend', '')).strip(), str(data.get('trunk', '')).strip()
+    strip = clean_int(data.get('strip', 0), 0, 15, 'Silinən rəqəm sayı')
+    timeout = clean_int(data.get('timeout', 60), 5, 300, 'Gözləmə müddəti')
+    if not PATTERN_RE.fullmatch(pattern) or pattern.count('[') != pattern.count(']'):
+        raise UserError('Şablon yanlışdır. Nümunə: _9XXXXXXX (9 və ardınca 7 rəqəm).')
+    if not re.fullmatch(r'\+?\d{0,20}', prepend):
+        raise UserError('Əvvələ əlavə olunan hissə yalnız rəqəm ola bilər (əvvəlində + ola bilər).')
+
+    def mutate(c):
+        if not c.execute('SELECT 1 FROM trunks WHERE name=?', (trunk,)).fetchone():
+            raise UserError('Xətt seçin.')
+        r = c.execute('SELECT id FROM outbound_rules WHERE pattern=?', (pattern,)).fetchone()
+        if r and r['id'] != rid:
+            raise UserError('Bu şablonla qayda artıq var.')
+        t = now_s()
+        if rid is None:
+            pos = c.execute('SELECT COALESCE(MAX(position), 0) + 1 FROM outbound_rules').fetchone()[0]
+            c.execute('INSERT INTO outbound_rules(name, pattern, strip, prepend, trunk, timeout, position, created, updated) VALUES(?,?,?,?,?,?,?,?,?)',
+                      (name, pattern, strip, prepend, trunk, timeout, pos, t, t))
+        elif c.execute('UPDATE outbound_rules SET name=?, pattern=?, strip=?, prepend=?, trunk=?, timeout=?, updated=? WHERE id=?',
+                       (name, pattern, strip, prepend, trunk, timeout, t, rid)).rowcount != 1:
+            raise UserError('Qayda tapılmadı.')
+    apply_change('outbound-' + ('create' if rid is None else 'update'), pattern, mutate, lambda: True,
+                 '%s -> %s' % (pattern, trunk))
+    return routes_get()
+
+
+def route_delete(table, rid):
+    need_routing()
+
+    def mutate(c):
+        if c.execute('DELETE FROM %s WHERE id=?' % table, (rid,)).rowcount != 1:
+            raise UserError('Qayda tapılmadı.')
+    apply_change(('outbound' if table == 'outbound_rules' else 'inbound') + '-delete', str(rid), mutate, lambda: True)
+    return routes_get()
+
+
+# ---------------------------------------------------------------- adopt: xətlərin və yönləndirmənin idxalı
+
+def drop_sections(lines, secs, rm):
+    """rm-dəki bölmələri (və onlara aid başlıq şərhlərini) çıxarıb qalan mətni və çıxarılan sətir sayını qaytarır."""
+    def tail_start(s):
+        j = s['end']
+        while j > s['start'] + 1 and (not lines[j - 1].strip() or lines[j - 1].lstrip().startswith(';')):
+            j -= 1
+        return j
+    drop = set()
+    for i, s in enumerate(secs):
+        nxt = i + 1 in rm
+        if i in rm:
+            drop.update(range(s['start'], s['end'] if (nxt or i + 1 == len(secs)) else tail_start(s)))
+        elif nxt:
+            drop.update(range(tail_start(s), s['end']))
+    kept = '\n'.join(l for i, l in enumerate(lines) if i not in drop)
+    return re.sub(r'\n{3,}', '\n\n', kept).rstrip('\n'), len(drop)
+
+
+def dial_blocks(lines, start, end):
+    """Kontekstin gövdəsini 'exten => X,1,...' + 'same => n,...' bloklarına ayırır."""
+    blocks, cur = [], None
+    for i in range(start, end):
+        s = re.split(r'(?<!\\);', lines[i], 1)[0].strip()
+        m = re.match(r'exten\s*=>\s*([^,]+),\s*([^,]+),(.*)$', s)
+        if m:
+            cur = {'exten': m.group(1).strip(), 'first': m.group(2).strip() == '1', 'start': i, 'last': i, 'apps': [m.group(3).strip()]}
+            blocks.append(cur)
+        elif s and cur and re.match(r'same\s*=>\s*n\s*,', s):
+            cur['apps'].append(s.split(',', 1)[1].strip())
+            cur['last'] = i
+        elif s:
+            cur = None
+    return blocks
+
+
+def as_inbound(b, known):
+    if not b['first'] or not NUM_RE.fullmatch(b['exten']):
+        return None
+    exts, timeout = set(), None
+    for a in b['apps']:
+        m = re.fullmatch(r'Dial\(PJSIP/(\d+),(\d+)\)', a)
+        r = re.fullmatch(r'MixMonitor\(\$\{UNIQUEID\}-\$\{CALLERID\(num\)\}-(\d+)\.wav(?:,b)?\)', a)
+        if m:
+            exts.add(m.group(1))
+            timeout = timeout or int(m.group(2))
+        elif r:
+            exts.add(r.group(1))
+        elif not re.fullmatch(r'NoOp\(.*\)|Hangup\(\)', a):
+            return None
+    if timeout is None or len(exts) != 1 or not exts <= known:
+        return None
+    return {'number': b['exten'], 'dest': exts.pop(), 'timeout': timeout}
+
+
+def as_outbound(b, trunks):
+    if not b['first'] or not PATTERN_RE.fullmatch(b['exten']):
+        return None
+    apps = [a for a in b['apps'] if not re.fullmatch(r'NoOp\(.*\)|Hangup\(\)', a)]
+    if len(apps) != 3:
+        return None
+    s = re.fullmatch(r'Set\(CALLEDNUM=(\+?\d*)\$\{EXTEN:(\d+)\}\)', apps[0])
+    d = re.fullmatch(r'Dial\(PJSIP/\$\{CALLEDNUM\}@([^,)]+),(\d+)\)', apps[2])
+    if not s or not d or apps[1] != 'MixMonitor(${UNIQUEID}-${CALLERID(num)}-${CALLEDNUM}.wav)' or d.group(1) not in trunks:
+        return None
+    return {'pattern': b['exten'], 'prepend': s.group(1), 'strip': int(s.group(2)), 'trunk': d.group(1), 'timeout': int(d.group(2))}
+
+
+def adopt_routing(dry_run):
+    pj, ex = os.path.join(AST_ETC, 'pjsip.conf'), os.path.join(AST_ETC, 'extensions.conf')
+    if not dry_run and os.geteuid() != 0:
+        raise SystemExit('root kimi icra edin: sudo python3 smartsip.py adopt')
+    pj_text, ex_text = open(pj, encoding='utf-8').read(), open(ex, encoding='utf-8').read()
+    with closing(db()) as c:
+        ext_rows = c.execute('SELECT ext, endpoint_opts FROM extensions').fetchall()
+    known = {r['ext'] for r in ext_rows}
+    ctxs = Counter(v for r in ext_rows for k, v in json.loads(r['endpoint_opts']) if k == 'context')
+    out_ctx = ctxs.most_common(1)[0][0] if ctxs else 'internal'
+
+    # --- xətlər (pjsip.conf)
+    lines, secs = parse_conf(pj_text)
+    by = {}
+    for i, s in enumerate(secs):
+        by.setdefault(s['name'], []).append(i)
+    trunks, rm, skipped = [], set(), []
+    for name, idx in by.items():
+        types = [secs[i]['type'] for i in idx]
+        if 'endpoint' not in types or name.isdigit() or not ({'registration', 'identify'} & set(types)):
+            continue
+        t = trunk_from_sections(name, [secs[i] for i in idx]) if TRUNK_RE.fullmatch(name) else None
+        if t:
+            trunks.append(t)
+            rm.update(idx)
+        else:
+            skipped.append(name)
+    tnames = {t['name'] for t in trunks}
+    in_ctxs = Counter(v for t in trunks for k, v in json.loads(t['extra'])['endpoint'] if k == 'context')
+    in_ctx = in_ctxs.most_common(1)[0][0] if in_ctxs else 'incoming'
+    kept, dropped = drop_sections(lines, secs, rm)
+    new_pj = kept + '\n\n; Xarici xətlər SmartSIP tərəfindən idarə olunur (əl ilə dəyişməyin).\n#include smartsip/pjsip_trunks.conf\n'
+
+    # --- yönləndirmə (extensions.conf)
+    xl = ex_text.split('\n')
+    heads = [(i, m.group(1)) for i, l in enumerate(xl) for m in [re.match(r'\s*\[([^\]]+)\]', l)] if m]
+    span = {}
+    for n, (i, name) in enumerate(heads):
+        span.setdefault(name, (i, heads[n + 1][0] if n + 1 < len(heads) else len(xl)))
+    inbound, outbound, cut = [], [], set()
+    if in_ctx in span:
+        for b in dial_blocks(xl, span[in_ctx][0] + 1, span[in_ctx][1]):
+            r = as_inbound(b, known)
+            if r:
+                inbound.append(r)
+                cut.update(range(b['start'], b['last'] + 1))
+    if out_ctx in span:
+        for b in dial_blocks(xl, span[out_ctx][0] + 1, span[out_ctx][1]):
+            r = as_outbound(b, tnames)
+            if r and r['pattern'] not in [o['pattern'] for o in outbound]:
+                outbound.append(r)
+                cut.update(range(b['start'], b['last'] + 1))
+    groups = {}
+    for r in inbound:
+        g = groups.setdefault(r['dest'], {'numbers': [], 'dest': [r['dest']], 'timeout': r['timeout']})
+        if r['number'] not in g['numbers']:
+            g['numbers'].append(r['number'])
+    routes = list(groups.values())
+    inc = {span[c][0]: '#include smartsip/%s.conf' % f for c, f in ((in_ctx, 'inbound'), (out_ctx, 'outbound')) if c in span}
+    out_lines = []
+    for i, l in enumerate(xl):
+        if i not in cut:
+            out_lines.append(l)
+        if i in inc:
+            out_lines.append(inc[i])
+    new_ex = re.sub(r'\n{3,}', '\n\n', '\n'.join(out_lines)).rstrip('\n') + '\n'
+    for c, f in ((in_ctx, 'inbound'), (out_ctx, 'outbound')):
+        if c not in span:
+            new_ex += '\n[%s]\n#include smartsip/%s.conf\n' % (c, f)
+
+    print('İdxal olunacaq xətlər (%d): %s' % (len(trunks), ', '.join(sorted(tnames)) or 'yoxdur'))
+    print('Toxunulmayan (qeyri-standart) xətlər: %s' % (', '.join(skipped) or 'yoxdur'))
+    print('pjsip.conf: %d sətir çıxarılır, #include əlavə olunur' % dropped)
+    print('Gələn zəng qaydaları ([%s]): %s' % (in_ctx, '; '.join('%s -> %s' % (', '.join(r['numbers']), r['dest'][0]) for r in routes) or 'yoxdur'))
+    print('Gedən zəng qaydaları ([%s]): %s' % (out_ctx, '; '.join('%s -> ilk %d rəqəm silinir, əvvələ "%s" yazılır, xətt %s' % (r['pattern'], r['strip'], r['prepend'], r['trunk']) for r in outbound) or 'yoxdur'))
+    print('extensions.conf: %d sətir çıxarılır, iki #include əlavə olunur' % len(cut))
+    if dry_run:
+        if '--preview' in sys.argv:
+            out = sys.argv[sys.argv.index('--preview') + 1]
+            os.makedirs(out, exist_ok=True)
+            for n, text in (('pjsip.conf', new_pj), ('extensions.conf', new_ex)):
+                with open(os.path.join(out, n), 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(text)
+        print('\n(sınaq rejimi — heç nə dəyişdirilmədi)')
+        return
+
+    kinds = ('endpoint', 'auth', 'aor', 'identify', 'registration')
+    snap = lambda: {(t['name'], k): cli_params('pjsip show %s %s' % (k, t['name'])) for t in trunks for k in kinds
+                    if k != 'registration' or t['register']}
+    eps = lambda: sorted(re.findall(r'^\s*Endpoint:\s+([^\s/<]+)', cli('pjsip show endpoints'), re.M))
+    plain = lambda cmd: re.sub(r'\[[\w.]+:\d+\]', '', cli(cmd))
+    before, before_eps, before_s = snap(), eps(), plain('dialplan show s@' + in_ctx)
+    if any(not v for (n, k), v in before.items() if k == 'endpoint'):
+        raise SystemExit('Asterisk-dən cari vəziyyət oxunmadı; heç nə dəyişdirilmədi.')
+
+    stamp = datetime.now(TZ).strftime('%Y%m%d-%H%M%S')
+    bdir = os.path.join(BACKUPS, 'adopt-routing-' + stamp)
+    os.makedirs(bdir, mode=0o750, exist_ok=True)
+    for f in (pj, ex):
+        shutil.copy2(f, bdir)
+        shutil.copy2(f, f + '_pre-smartsip-routing_' + stamp)
+    gen = (GEN_TRUNKS, GEN_IN, GEN_OUT)
+
+    def restore():
+        shutil.copy2(os.path.join(bdir, 'pjsip.conf'), pj)
+        shutil.copy2(os.path.join(bdir, 'extensions.conf'), ex)
+        reload_asterisk(True)
+
+    migrate()
+    c = db()
+    try:
+        t = now_s()
+        c.execute('BEGIN IMMEDIATE')
+        for tr in trunks:
+            c.execute('INSERT INTO trunks VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                      (tr['name'], tr['server'], tr['proxy'], tr['number'], tr['username'], tr['password'],
+                       tr['transport'], tr['register'], tr['extra'], t, t))
+        for r in routes:
+            c.execute('INSERT INTO inbound_routes(numbers, dest, timeout, created, updated) VALUES(?,?,?,?,?)',
+                      (json.dumps(r['numbers']), json.dumps(r['dest']), r['timeout'], t, t))
+        for n, r in enumerate(outbound):
+            c.execute('INSERT INTO outbound_rules(name, pattern, strip, prepend, trunk, timeout, position, created, updated) VALUES(?,?,?,?,?,?,?,?,?)',
+                      ('', r['pattern'], r['strip'], r['prepend'], r['trunk'], r['timeout'], n + 1, t, t))
+        if trunks:
+            x = json.loads(Counter(tr['extra'] for tr in trunks).most_common(1)[0][0])
+            x['auth'] = [o for o in x['auth'] if o[0] != 'md5_cred']
+            x['sections'] = []
+            c.execute("INSERT OR REPLACE INTO settings VALUES('trunk_profile', ?)", (json.dumps(x),))
+        for k, v in (('inbound_context', in_ctx), ('outbound_context', out_ctx), ('adopted_routing', '1')):
+            c.execute('INSERT OR REPLACE INTO settings VALUES(?, ?)', (k, v))
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)',
+                  (t, 'adopt-routing', '', '%d xətt, %d gələn, %d gedən qayda idxal olundu' % (len(trunks), len(routes), len(outbound))))
+        texts = render_routing(c)
+        for path, text in zip(gen, texts):
+            write_atomic(path, text)
+        for f, text in ((pj, new_pj), (ex, new_ex)):
+            st = os.stat(f)
+            with open(f, 'w', encoding='utf-8', newline='\n') as h:
+                h.write(text)
+            os.chmod(f, st.st_mode & 0o777)
+        for path in (bdir,) + gen + tuple(os.path.join(bdir, f) for f in os.listdir(bdir)):
+            shutil.chown(path, 'asterisk', 'asterisk')
+        reload_asterisk(True)
+        time.sleep(3)
+        after, diffs = snap(), []
+        if before_eps != eps():
+            diffs.append('endpoint siyahısı dəyişdi: %s' % sorted(set(before_eps) ^ set(eps())))
+        for key in before:
+            b, a = before[key], after[key]
+            diffs += ['%s %s.%s: %r -> %r' % (key[0], key[1], k, b.get(k), a.get(k)) for k in sorted(set(b) | set(a)) if b.get(k) != a.get(k)]
+        if before_s != plain('dialplan show s@' + in_ctx):
+            diffs.append('[%s] kontekstində s qaydası dəyişdi' % in_ctx)
+        shown_in, shown_out = cli('dialplan show ' + in_ctx), cli('dialplan show ' + out_ctx)
+        if shown_in.count(MARK_IN) != texts[3] or shown_out.count(MARK_OUT) != texts[4]:
+            diffs.append('yaradılan zəng qaydaları yüklənmədi (%d/%d gələn, %d/%d gedən)'
+                         % (shown_in.count(MARK_IN), texts[3], shown_out.count(MARK_OUT), texts[4]))
+        for r in routes:
+            for num in r['numbers']:
+                if 'Dial(PJSIP/%s,' % r['dest'][0] not in cli('dialplan show %s@%s' % (num, in_ctx)):
+                    diffs.append('%s nömrəsi %s-ə yönlənmir' % (num, r['dest'][0]))
+        if diffs:
+            c.execute('ROLLBACK')
+            restore()
+            print('\nFƏRQ TAPILDI — bütün dəyişikliklər geri qaytarıldı:')
+            print('\n'.join('  ' + d for d in diffs[:40]))
+            raise SystemExit(1)
+        c.execute('COMMIT')
+    except SystemExit:
+        raise
+    except BaseException as e:
+        if c.in_transaction:
+            c.execute('ROLLBACK')
+        restore()
+        raise SystemExit('Xəta: %s — dəyişikliklər geri qaytarıldı.' % e)
+    finally:
+        c.close()
+    shutil.chown(DB, 'asterisk', 'asterisk')
+    print('\nHAZIRDIR: %d xətt əvvəlki ilə eynidir (%d parametr müqayisə olundu); %d gələn, %d gedən qayda SmartSIP-ə keçdi.'
+          % (len(trunks), sum(len(v) for v in before.values()), len(routes), len(outbound)))
+    print('Ehtiyat nüsxə: ' + bdir)
+
+
+WRITE_ROUTES = [
+    ('POST', r'/api/extensions', lambda m, d: ext_create(d)),
+    ('PUT', r'/api/extensions/(\d+)', lambda m, d: ext_update(m.group(1), d)),
+    ('DELETE', r'/api/extensions/(\d+)', lambda m, d: ext_delete(m.group(1))),
+    ('POST', r'/api/trunks', lambda m, d: trunk_create(d)),
+    ('PUT', r'/api/trunks/([a-z0-9-]+)', lambda m, d: trunk_update(m.group(1), d)),
+    ('DELETE', r'/api/trunks/([a-z0-9-]+)', lambda m, d: trunk_delete(m.group(1))),
+    ('POST', r'/api/inbound', lambda m, d: inbound_save(None, d)),
+    ('PUT', r'/api/inbound/(\d+)', lambda m, d: inbound_save(int(m.group(1)), d)),
+    ('DELETE', r'/api/inbound/(\d+)', lambda m, d: route_delete('inbound_routes', int(m.group(1)))),
+    ('POST', r'/api/outbound', lambda m, d: outbound_save(None, d)),
+    ('PUT', r'/api/outbound/(\d+)', lambda m, d: outbound_save(int(m.group(1)), d)),
+    ('DELETE', r'/api/outbound/(\d+)', lambda m, d: route_delete('outbound_rules', int(m.group(1)))),
+]
+
+
 # ---------------------------------------------------------------- HTTP
 
 class H(BaseHTTPRequestHandler):
@@ -854,6 +1479,12 @@ class H(BaseHTTPRequestHandler):
                 self.send(200, diag())
             elif u.path == '/api/log':
                 self.send(200, tail_log(400))
+            elif u.path == '/api/trunks':
+                self.send(200, trunk_list())
+            elif re.fullmatch(r'/api/trunks/[a-z0-9-]+', u.path):
+                self.send(200, trunk_get(u.path.rsplit('/', 1)[1]))
+            elif u.path == '/api/routes':
+                self.send(200, routes_get())
             elif u.path == '/api/audit':
                 self.send(200, audit_list())
             elif re.fullmatch(r'/api/extensions/\d+', u.path):
@@ -884,16 +1515,12 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, {'error': 'Yanlış sorğu.'})
         path = urlparse(self.path).path
-        m = re.fullmatch(r'/api/extensions/(\d+)', path)
         try:
-            if self.command == 'POST' and path == '/api/extensions':
-                self.send(200, ext_create(data))
-            elif self.command == 'PUT' and m:
-                self.send(200, ext_update(m.group(1), data))
-            elif self.command == 'DELETE' and m:
-                self.send(200, ext_delete(m.group(1)))
-            else:
-                self.send(404, {'error': 'Tapılmadı.'})
+            for method, pat, fn in WRITE_ROUTES:
+                m = re.fullmatch(pat, path)
+                if m and method == self.command:
+                    return self.send(200, fn(m, data))
+            self.send(404, {'error': 'Tapılmadı.'})
         except UserError as e:
             self.send(400, {'error': str(e)})
         except (BrokenPipeError, ConnectionResetError):
@@ -1002,7 +1629,7 @@ button.s{padding:4px 10px;font-size:12.5px}button.dng{color:var(--bad);border-co
 #modal{position:fixed;inset:0;background:rgba(10,14,20,.55);display:none;align-items:flex-start;justify-content:center;padding:8vh 16px;z-index:20;overflow:auto}#modal.on{display:flex}
 .dlg{background:var(--card);border:1px solid var(--line);border-radius:14px;width:100%;max-width:480px;box-shadow:0 20px 60px rgba(0,0,0,.3)}
 .dlg h2{margin:0;padding:15px 20px;font-size:16px;border-bottom:1px solid var(--line)}.dlg .bd{padding:16px 20px;display:flex;flex-direction:column;gap:13px}
-.dlg label{display:flex;flex-direction:column;gap:5px;font-size:12.5px;font-weight:600;color:var(--mut)}.dlg label input{font-weight:400}
+.dlg label{display:flex;flex-direction:column;gap:5px;font-size:12.5px;font-weight:600;color:var(--mut)}.dlg label input,.dlg label select{font-weight:400}.dlg label.c{flex-direction:row;align-items:center;font-weight:400}.dlg .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}.dlg .hint{font-size:12.5px;color:var(--mut);line-height:1.6}
 .dlg .row{display:flex;gap:8px}.dlg .row input{flex:1;min-width:0}.dlg .ft{display:flex;gap:8px;padding:14px 20px;border-top:1px solid var(--line)}.dlg .ft .sp{flex:1}
 .dlg .inf{background:var(--soft);border-radius:9px;padding:10px 13px;font-size:13px;line-height:1.7}.dlg .msg{color:var(--bad);font-size:13px;min-height:1em}
 @media(max-width:820px){body{flex-direction:column}aside{width:auto;height:auto;position:static;flex-direction:row;align-items:center}
@@ -1031,9 +1658,10 @@ const DISP={'ANSWERED':['Cavablandı','ok'],'NO ANSWER':['Cavabsız','warn'],'BU
 const DIR={in:'Gələn',out:'Gedən',int:'Daxili'};
 const badge=(m,k)=>{const v=m[k]||[k,'off'];return `<span class="b ${v[1]}">${esc(v[0])}</span>`};
 const who=(n,name)=>esc(n)+(name?` <small>${esc(name)}</small>`:'');
-const ICON={home:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.900 1.900 6.500 5.500"/><path d="M16 5a3.500 3.500 0 010 6.500M18.500 14.800c1.700.800 2.700 2.500 3 5.200"/>',link:'<path d="M10 14a4.500 4.500 0 006.400 0l3-3a4.500 4.500 0 00-6.400-6.400l-1 1"/><path d="M14 10a4.500 4.500 0 00-6.400 0l-3 3a4.500 4.500 0 006.400 6.400l1-1"/>',phone:'<path d="M5 3h4l2 5-2.500 1.500a11 11 0 006 6L16 13l5 2v4a2 2 0 01-2 2A16 16 0 013 5a2 2 0 012-2z"/>',pulse:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',list:'<path d="M8 6h13M8 12h13M8 18h13M3.500 6h.010M3.500 12h.010M3.500 18h.010"/>'};
+const ICON={home:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.900 1.900 6.500 5.500"/><path d="M16 5a3.500 3.500 0 010 6.500M18.500 14.800c1.700.800 2.700 2.500 3 5.200"/>',link:'<path d="M10 14a4.500 4.500 0 006.400 0l3-3a4.500 4.500 0 00-6.400-6.400l-1 1"/><path d="M14 10a4.500 4.500 0 00-6.400 0l-3 3a4.500 4.500 0 006.400 6.400l1-1"/>',phone:'<path d="M5 3h4l2 5-2.500 1.500a11 11 0 006 6L16 13l5 2v4a2 2 0 01-2 2A16 16 0 013 5a2 2 0 012-2z"/>',pulse:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',list:'<path d="M8 6h13M8 12h13M8 18h13M3.500 6h.010M3.500 12h.010M3.500 18h.010"/>',route:'<circle cx="5" cy="6" r="2.500"/><circle cx="19" cy="18" r="2.500"/><path d="M7.500 6H15a3 3 0 010 6H9a3 3 0 000 6h7.500"/>'};
 const svg=k=>`<svg viewBox="0 0 24 24">${ICON[k]}</svg>`;
-let S=null,D=null,cur=null,tick=0;
+let S=null,D=null,cur=null,tick=0,T={managed:false,trunks:[],transports:[]},R=null;
+const OFFNOTE='Xətlərin və yönləndirmənin idarəsi hələ aktiv deyil. Mövcud qaydaları SmartSIP-ə keçirmək üçün serverdə bir dəfə icra edin: <code>sudo python3 /opt/smartsip/smartsip.py adopt</code> (əvvəlcə nə dəyişəcəyini görmək üçün sonuna <code>--dry-run</code> əlavə edin).';
 async function get(u){const r=await fetch(u);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
 async function send(m,u,b){const r=await fetch(u,{method:m,headers:{'Content-Type':'application/json','X-SmartSIP':'1'},body:JSON.stringify(b||{})});
  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'HTTP '+r.status);return d}
@@ -1041,7 +1669,7 @@ const genPw=()=>{const a='abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ234567
 const closeDlg=()=>{$('#modal').className='';$('#modal').innerHTML=''};
 function dlg(html){const m=$('#modal');m.innerHTML='<div class="dlg">'+html+'</div>';m.className='on';m.onmousedown=e=>{if(e.target===m)closeDlg()};const i=$('input:not([readonly])',m);if(i)i.focus()}
 async function run(btn,fn){const m=$('#modal .msg');m.textContent='';const bs=[...document.querySelectorAll('#modal button')];bs.forEach(b=>b.disabled=true);const t=btn.textContent;btn.textContent='Tətbiq olunur…';
- try{await fn();closeDlg();loadStatus()}catch(e){m.textContent=e.message;bs.forEach(b=>b.disabled=false);btn.textContent=t}}
+ try{await fn();closeDlg();loadStatus();if(PAGES[cur].reload)PAGES[cur].reload()}catch(e){m.textContent=e.message;bs.forEach(b=>b.disabled=false);btn.textContent=t}}
 function extNew(){dlg(`<h2>Yeni daxili nömrə</h2><div class="bd">
   <label>Nömrə<input id="f-ext" inputmode="numeric" maxlength="5" placeholder="məs. 206"></label>
   <label>Ad<input id="f-name" maxlength="40" placeholder="məs. Qəbul otağı"></label>
@@ -1061,6 +1689,52 @@ async function extEdit(ext){let x;try{x=await get('/api/extensions/'+ext)}catch(
  $('#f-ok').onclick=e=>run(e.target,()=>send('PUT','/api/extensions/'+ext,{name:$('#f-name').value,password:pw.value}));
  $('#f-del').onclick=e=>{if(e.target.dataset.sure)return run(e.target,()=>send('DELETE','/api/extensions/'+ext));e.target.dataset.sure=1;e.target.textContent='Bəli, '+ext+' silinsin';e.target.className='dng p';e.target.style.background='var(--bad)'}}
 addEventListener('keydown',e=>{if(e.key==='Escape')closeDlg()});
+const val=id=>$('#'+id).value.trim();
+function delBtn(label,fn){const b=$('#f-del');if(!b)return;b.onclick=()=>{if(b.dataset.sure)return run(b,fn);b.dataset.sure=1;b.textContent='Bəli, '+label+' silinsin';b.className='dng p';b.style.background='var(--bad)'}}
+const foot=(edit)=>`<div class="msg"></div></div><div class="ft">${edit?'<button class="dng" id="f-del">Sil</button>':''}<span class="sp"></span><button id="f-x">Bağla</button><button class="p" id="f-ok">${edit?'Yadda saxla':'Yarat'}</button></div>`;
+async function trunkDlg(name){let x={server:'',proxy:'',number:'',username:'',password:'',transport:T.transports[0]||'',register:true};
+ if(name){try{x=await get('/api/trunks/'+encodeURIComponent(name))}catch(e){return}}
+ const tr=[...new Set([...T.transports,x.transport].filter(Boolean))];
+ dlg(`<h2>${name?'Xətt '+esc(name):'Yeni xarici xətt'}</h2><div class="bd">
+  ${name?'':'<label>Ad<input id="f-name" maxlength="31" placeholder="məs. provayder-1"></label>'}
+  <div class="two"><label>Server<input id="f-server" value="${esc(x.server)}" placeholder="sip.provayder.az"></label>
+  <label>Proksi (varsa)<input id="f-proxy" value="${esc(x.proxy)}" placeholder="10.0.0.1:5060"></label></div>
+  <div class="two"><label>Nömrə<input id="f-number" value="${esc(x.number)}" placeholder="+994125550000"></label>
+  <label>Transport<select id="f-tr"><option value="">(standart)</option>${tr.map(t=>`<option${t===x.transport?' selected':''}>${esc(t)}</option>`).join('')}</select></label></div>
+  <label>İstifadəçi adı<input id="f-user" value="${esc(x.username)}" placeholder="boş qalsa: nömrə@server" autocomplete="off"></label>
+  <label>Parol<div class="row"><input id="f-pw" type="password" value="${esc(x.password)}" autocomplete="new-password" spellcheck="false"><button type="button" id="f-show">Göstər</button></div></label>
+  <label class="c"><input type="checkbox" id="f-reg"${x.register?' checked':''}> Provayderdə qeydiyyatdan keç</label>
+  ${foot(name)}`);
+ const pw=$('#f-pw');$('#f-show').onclick=e=>{pw.type=pw.type==='password'?'text':'password';e.target.textContent=pw.type==='password'?'Göstər':'Gizlət'};$('#f-x').onclick=closeDlg;
+ const body=()=>({name:name||val('f-name'),server:val('f-server'),proxy:val('f-proxy'),number:val('f-number'),username:val('f-user'),password:pw.value,transport:$('#f-tr').value,register:$('#f-reg').checked});
+ $('#f-ok').onclick=e=>run(e.target,()=>name?send('PUT','/api/trunks/'+encodeURIComponent(name),body()):send('POST','/api/trunks',body()));
+ delBtn(name,()=>send('DELETE','/api/trunks/'+encodeURIComponent(name)))}
+function inDlg(id){const x=id?R.inbound.find(r=>r.id===id):{numbers:[],dest:[],timeout:30};if(!x)return;
+ dlg(`<h2>${id?'Gələn zəng qaydası':'Yeni gələn zəng qaydası'}</h2><div class="bd">
+  <label>Xarici nömrələr<input id="f-nums" value="${esc(x.numbers.join(', '))}" placeholder="məs. 5550000, +994125550000"></label>
+  <label>Çalacaq daxili nömrələr<input id="f-dest" value="${esc(x.dest.join(', '))}" placeholder="məs. 100 və ya 100, 101" list="f-exts"></label>
+  <datalist id="f-exts">${R.exts.map(e=>`<option value="${esc(e.ext)}">${esc(e.name)}</option>`).join('')}</datalist>
+  <label>Gözləmə müddəti (saniyə)<input id="f-to" type="number" min="5" max="300" value="${x.timeout}"></label>
+  <div class="hint">Provayder nömrəni müxtəlif formada göndərə bilər, ona görə hər iki yazılışı vergüllə əlavə edin. Bir neçə daxili nömrə yazsanız, hamısı eyni vaxtda çalacaq. Danışıq yazılır.</div>
+  ${foot(id)}`);
+ $('#f-x').onclick=closeDlg;const body=()=>({numbers:val('f-nums'),dest:val('f-dest'),timeout:val('f-to')});
+ $('#f-ok').onclick=e=>run(e.target,()=>id?send('PUT','/api/inbound/'+id,body()):send('POST','/api/inbound',body()));
+ delBtn('qayda',()=>send('DELETE','/api/inbound/'+id))}
+function outDlg(id){const x=id?R.outbound.find(r=>r.id===id):{name:'',pattern:'',strip:0,prepend:'',trunk:R.trunks[0]||'',timeout:60};if(!x)return;
+ dlg(`<h2>${id?'Gedən zəng qaydası':'Yeni gedən zəng qaydası'}</h2><div class="bd">
+  <label>Ad<input id="f-name" maxlength="40" value="${esc(x.name)}" placeholder="məs. Şəhər nömrələri"></label>
+  <div class="two"><label>Yığılan nömrənin şablonu<input id="f-pat" value="${esc(x.pattern)}" placeholder="_9XXXXXXX" spellcheck="false"></label>
+  <label>Xətt<select id="f-trunk">${R.trunks.map(t=>`<option${t===x.trunk?' selected':''}>${esc(t)}</option>`).join('')}</select></label></div>
+  <div class="two"><label>Əvvəldən silinən rəqəm sayı<input id="f-strip" type="number" min="0" max="15" value="${x.strip}"></label>
+  <label>Əvvələ əlavə olunan<input id="f-pre" value="${esc(x.prepend)}" placeholder="+99412"></label></div>
+  <label>Gözləmə müddəti (saniyə)<input id="f-to" type="number" min="5" max="300" value="${x.timeout}"></label>
+  <div class="hint">Şablon <code>_</code> ilə başlayır: <code>X</code> = 0–9, <code>Z</code> = 1–9, <code>N</code> = 2–9, <code>.</code> = istənilən davam. <code>_9XXXXXXX</code> — 9 və ardınca 7 rəqəm. Nümunə: <span id="f-ex"></span></div>
+  ${foot(id)}`);
+ const ex=()=>{const p=val('f-pat').replace(/^_/,'').replace(/\[(\d).*?\]/g,'$1').replace(/[XZN]/g,'5').replace(/[.!]/,'1234');const st=+val('f-strip')||0;$('#f-ex').textContent=p?p+' yığılanda xəttə '+val('f-pre')+p.slice(st)+' gedir.':''};
+ ['f-pat','f-strip','f-pre'].forEach(i=>$('#'+i).oninput=ex);ex();
+ $('#f-x').onclick=closeDlg;const body=()=>({name:val('f-name'),pattern:val('f-pat'),strip:val('f-strip'),prepend:val('f-pre'),trunk:$('#f-trunk').value,timeout:val('f-to')});
+ $('#f-ok').onclick=e=>run(e.target,()=>id?send('PUT','/api/outbound/'+id,body()):send('POST','/api/outbound',body()));
+ delBtn('qayda',()=>send('DELETE','/api/outbound/'+id))}
 
 const PAGES={
  dash:{title:'İcmal',icon:'home',html:`
@@ -1108,13 +1782,32 @@ const PAGES={
    $('#xt').innerHTML='<thead><tr><th>Nömrə</th><th>Ad</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th><th></th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td><td>${p.managed?`<button class="s" data-ext="${esc(p.ext)}">Ayarlar</button>`:''}</td></tr>`).join('')||'<tr><td colspan="7" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>'}
  },
  trunk:{title:'Xarici xətlər',icon:'link',html:`
-  <div class="card"><h2>Qeydiyyatlar</h2><div class="scroll"><table id="rt"></table></div></div>
+  <div class="card" id="tk-off" hidden><div class="note" style="border:0">${OFFNOTE}</div></div>
+  <div class="card" id="tk-card" hidden><h2>Xətlər <span class="sp"></span><button class="p s" id="tk-add">+ Yeni xətt</button></h2><div class="scroll"><table id="tk"></table></div></div>
+  <div class="card" id="rt-card"><h2>Qeydiyyatlar</h2><div class="scroll"><table id="rt"></table></div></div>
   <div class="card"><h2>Provayderə yol</h2><div id="rp"><div class="empty">Yoxlanılır…</div></div></div>`,
+  enter(){this.reload();$('#tk-add').onclick=()=>trunkDlg();$('#tk').onclick=e=>{const b=e.target.closest('button[data-n]');if(b)trunkDlg(b.dataset.n)}},
+  async reload(){try{T=await get('/api/trunks');if(cur==='trunk')this.update()}catch(e){}},
   update(){
    if(!S)return;
+   $('#tk-off').hidden=S.routing;$('#tk-card').hidden=!T.managed;$('#rt-card').hidden=T.managed;
+   if(T.managed)$('#tk').innerHTML='<thead><tr><th>Ad</th><th>Nömrə</th><th>Server</th><th>Proksi</th><th>Vəziyyət</th><th></th></tr></thead><tbody>'+(T.trunks.map(t=>{const r=S.regs.find(r=>r.name===t.name);return `<tr><td><b>${esc(t.name)}</b></td><td class="num">${esc(t.number)}</td><td>${esc(t.server)}</td><td class="num">${esc(t.proxy)||'<span class="m">—</span>'}</td><td>${!t.register?'<span class="b off">Qeydiyyatsız</span>':r?badge(REG,r.status):'<span class="b off">Naməlum</span>'}</td><td><button class="s" data-n="${esc(t.name)}">Ayarlar</button></td></tr>`}).join('')||'<tr><td colspan="6" class="empty">Xarici xətt qurulmayıb.</td></tr>')+'</tbody>';
    $('#rt').innerHTML='<thead><tr><th>Xətt</th><th>Server</th><th>Vəziyyət</th></tr></thead><tbody>'+(S.regs.map(r=>`<tr><td><b>${esc(r.name)}</b></td><td>${esc(r.server)}</td><td>${badge(REG,r.status)}</td></tr>`).join('')||'<tr><td colspan="3" class="empty">Xarici xətt qurulmayıb.</td></tr>')+'</tbody>';
    if(D){const c=D.checks.filter(c=>c.title==='Provayder serverinə yol'||c.title==='Xarici xətt qeydiyyatı');$('#rp').innerHTML=c.map(check).join('')||'<div class="empty">Məlumat yoxdur.</div>'}
   }
+ },
+ route:{title:'Yönləndirmə',icon:'route',html:`
+  <div class="card" id="ro-off" hidden><div class="note" style="border:0">${OFFNOTE}</div></div>
+  <div class="card"><h2>Gələn zənglər <small>xarici nömrəyə gələn zəng hansı daxili nömrədə çalsın</small><span class="sp"></span><button class="p s" id="ri-add" hidden>+ Yeni qayda</button></h2><div class="scroll"><table id="ri"></table></div></div>
+  <div class="card"><h2>Gedən zənglər <small>yığılan nömrə hansı xətlə çıxsın</small><span class="sp"></span><button class="p s" id="ro-add" hidden>+ Yeni qayda</button></h2><div class="scroll"><table id="ro"></table></div></div>`,
+  enter(){this.reload();$('#ri-add').onclick=()=>inDlg();$('#ro-add').onclick=()=>outDlg();
+   $('#ri').onclick=e=>{const b=e.target.closest('button[data-id]');if(b)inDlg(+b.dataset.id)};$('#ro').onclick=e=>{const b=e.target.closest('button[data-id]');if(b)outDlg(+b.dataset.id)}},
+  async reload(){try{R=await get('/api/routes');if(cur==='route')this.update()}catch(e){}},
+  update(){
+   if(!R||!$('#ri'))return;$('#ro-off').hidden=R.managed;$('#ri-add').hidden=$('#ro-add').hidden=!R.managed;
+   const nm=e=>{const x=R.exts.find(a=>a.ext===e)||{},p=S&&S.phones.find(a=>a.ext===e);return who(e,x.name||(p&&p.name)||'')};
+   $('#ri').innerHTML='<thead><tr><th>Xarici nömrə</th><th>Çalacaq daxili nömrə</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.inbound.map(r=>`<tr><td class="num"><b>${r.numbers.map(esc).join('</b>, <b>')}</b></td><td>${r.dest.map(nm).join(', ')}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="4" class="empty">Gələn zəng qaydası yoxdur.</td></tr>')+'</tbody>';
+   $('#ro').innerHTML='<thead><tr><th>Ad</th><th>Şablon</th><th>Nömrə necə dəyişir</th><th>Xətt</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.outbound.map(r=>`<tr><td>${esc(r.name)||'<span class="m">—</span>'}</td><td class="num"><b>${esc(r.pattern)}</b></td><td>${r.strip?'ilk '+r.strip+' rəqəm silinir':'silinmir'}${r.prepend?', əvvələ '+esc(r.prepend)+' yazılır':''}</td><td>${esc(r.trunk)}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Gedən zəng qaydası yoxdur.</td></tr>')+'</tbody>'}
  },
  calls:{title:'Zənglər',icon:'phone',html:`
   <div class="card"><form class="bar" id="f">
@@ -1188,7 +1881,18 @@ setInterval(loadStatus,5000);setInterval(loadDiag,60000);
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'adopt':
-        adopt('--dry-run' in sys.argv)
+        dry = '--dry-run' in sys.argv
+        if managed() and routing_managed():
+            raise SystemExit('Artıq aktivdir: nömrələr, xətlər və yönləndirmə SmartSIP tərəfindən idarə olunur.')
+        if not managed():
+            print('== 1-ci mərhələ: daxili nömrələr ==')
+            adopt(dry)
+            _cache.clear()
+            if dry:
+                print('\n2-ci mərhələ (xətlər və yönləndirmə) birincidən sonra yoxlanıla bilər.')
+                raise SystemExit(0)
+        print('== 2-ci mərhələ: xarici xətlər və zəng yönləndirməsi ==')
+        adopt_routing(dry)
     elif len(sys.argv) > 1:
         raise SystemExit('İstifadə: smartsip.py [adopt [--dry-run [--preview QOVLUQ]]]')
     else:
