@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 
 
 def env(name, default=None):
@@ -653,20 +653,7 @@ def adopt(dry_run):
     sig = Counter((r['endpoint_opts'], r['auth_opts'], r['aor_opts']) for r in rows).most_common(1)[0][0]
     profile = {'endpoint': json.loads(sig[0]), 'auth': json.loads(sig[1]), 'aor': json.loads(sig[2])}
 
-    def tail_start(s):
-        j = s['end']
-        while j > s['start'] + 1 and (not lines[j - 1].strip() or lines[j - 1].lstrip().startswith(';')):
-            j -= 1
-        return j
-    drop = set()
-    for i, s in enumerate(secs):
-        nxt = i + 1 in rm
-        if i in rm:
-            drop.update(range(s['start'], s['end'] if (nxt or i + 1 == len(secs)) else tail_start(s)))
-        elif nxt:
-            drop.update(range(tail_start(s), s['end']))
-    kept = '\n'.join(l for i, l in enumerate(lines) if i not in drop)
-    kept = re.sub(r'\n{3,}', '\n\n', kept).rstrip('\n')
+    kept, ndrop = drop_sections(lines, secs, rm)
     new_pj = kept + '\n\n; Daxili nömrələr SmartSIP tərəfindən idarə olunur (əl ilə dəyişməyin).\n#include smartsip/pjsip_extensions.conf\n'
     new_ex = ex_text
     for c in contexts:
@@ -677,7 +664,7 @@ def adopt(dry_run):
 
     print('İdxal olunacaq nömrələr (%d): %s' % (len(rows), ', '.join(r['ext'] for r in rows)))
     print('Toxunulmayan (qeyri-standart) nömrələr: %s' % (', '.join(skipped) or 'yoxdur'))
-    print('pjsip.conf: %d sətirdən %d-i çıxarılır, #include əlavə olunur' % (len(lines), len(drop)))
+    print('pjsip.conf: %d sətirdən %d-i çıxarılır, #include əlavə olunur' % (len(lines), ndrop))
     print('extensions.conf: [%s] kontekst(lər)inə "include => %s" əlavə olunur' % (', '.join(contexts), DIAL_CONTEXT))
     if missing_ctx:
         raise SystemExit('extensions.conf-da kontekst tapılmadı: ' + ', '.join(missing_ctx))
@@ -1146,19 +1133,25 @@ def route_delete(table, rid):
 # ---------------------------------------------------------------- adopt: xətlərin və yönləndirmənin idxalı
 
 def drop_sections(lines, secs, rm):
-    """rm-dəki bölmələri (və onlara aid başlıq şərhlərini) çıxarıb qalan mətni və çıxarılan sətir sayını qaytarır."""
+    """rm-dəki bölmələri (və onlara aid başlıq şərhlərini) çıxarıb qalan mətni və çıxarılan sətir sayını qaytarır.
+    Bölmə növbəti bölmədə və ya '#include' kimi direktivdə bitir: direktivlər heç vaxt çıxarılmır."""
+    def body_end(s):
+        return next((j for j in range(s['start'] + 1, s['end']) if lines[j].lstrip().startswith('#')), s['end'])
+
     def tail_start(s):
-        j = s['end']
+        j = body_end(s)
         while j > s['start'] + 1 and (not lines[j - 1].strip() or lines[j - 1].lstrip().startswith(';')):
             j -= 1
         return j
     drop = set()
     for i, s in enumerate(secs):
-        nxt = i + 1 in rm
+        nxt = i + 1 in rm and body_end(s) == s['end']
         if i in rm:
-            drop.update(range(s['start'], s['end'] if (nxt or i + 1 == len(secs)) else tail_start(s)))
+            drop.update(range(s['start'], s['end'] if nxt else tail_start(s)))
         elif nxt:
             drop.update(range(tail_start(s), s['end']))
+    if any(lines[i].lstrip().startswith('#') for i in drop):
+        raise SystemExit('Daxili xəta: direktiv sətri silinəcəkdi; heç nə dəyişdirilmədi.')
     kept = '\n'.join(l for i, l in enumerate(lines) if i not in drop)
     return re.sub(r'\n{3,}', '\n\n', kept).rstrip('\n'), len(drop)
 
@@ -1282,6 +1275,11 @@ def adopt_routing(dry_run):
         if c not in span:
             new_ex += '\n[%s]\n#include smartsip/%s.conf\n' % (c, f)
 
+    directives = lambda text: sorted(l.strip() for l in text.split('\n') if l.lstrip().startswith('#'))
+    for old_text, new_text, added in ((pj_text, new_pj, 1), (ex_text, new_ex, 2)):
+        if len(directives(new_text)) != len(directives(old_text)) + added \
+                or not set(directives(old_text)) <= set(directives(new_text)):
+            raise SystemExit('Daxili xəta: mövcud #include sətirləri qorunmadı; heç nə dəyişdirilmədi.')
     print('İdxal olunacaq xətlər (%d): %s' % (len(trunks), ', '.join(sorted(tnames)) or 'yoxdur'))
     print('Toxunulmayan (qeyri-standart) xətlər: %s' % (', '.join(skipped) or 'yoxdur'))
     print('pjsip.conf: %d sətir çıxarılır, #include əlavə olunur' % dropped)
@@ -1660,6 +1658,7 @@ const badge=(m,k)=>{const v=m[k]||[k,'off'];return `<span class="b ${v[1]}">${es
 const who=(n,name)=>esc(n)+(name?` <small>${esc(name)}</small>`:'');
 const ICON={home:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.900 1.900 6.500 5.500"/><path d="M16 5a3.500 3.500 0 010 6.500M18.500 14.800c1.700.800 2.700 2.500 3 5.200"/>',link:'<path d="M10 14a4.500 4.500 0 006.400 0l3-3a4.500 4.500 0 00-6.400-6.400l-1 1"/><path d="M14 10a4.500 4.500 0 00-6.400 0l-3 3a4.500 4.500 0 006.400 6.400l1-1"/>',phone:'<path d="M5 3h4l2 5-2.500 1.500a11 11 0 006 6L16 13l5 2v4a2 2 0 01-2 2A16 16 0 013 5a2 2 0 012-2z"/>',pulse:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',list:'<path d="M8 6h13M8 12h13M8 18h13M3.500 6h.010M3.500 12h.010M3.500 18h.010"/>',route:'<circle cx="5" cy="6" r="2.500"/><circle cx="19" cy="18" r="2.500"/><path d="M7.500 6H15a3 3 0 010 6H9a3 3 0 000 6h7.500"/>'};
 const svg=k=>`<svg viewBox="0 0 24 24">${ICON[k]}</svg>`;
+const put=(q,h)=>{const e=$(q);if(e&&e._h!==h){e.innerHTML=h;e._h=h}};
 let S=null,D=null,cur=null,tick=0,T={managed:false,trunks:[],transports:[]},R=null;
 const OFFNOTE='Xətlərin və yönləndirmənin idarəsi hələ aktiv deyil. Mövcud qaydaları SmartSIP-ə keçirmək üçün serverdə bir dəfə icra edin: <code>sudo python3 /opt/smartsip/smartsip.py adopt</code> (əvvəlcə nə dəyişəcəyini görmək üçün sonuna <code>--dry-run</code> əlavə edin).';
 async function get(u){const r=await fetch(u);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
@@ -1779,7 +1778,7 @@ const PAGES={
    if(!S)return;const q=$('#xq').value.trim().toLowerCase(),f=$('#xs').value;
    const rows=S.phones.filter(p=>(!q||(p.ext+' '+p.name).toLowerCase().includes(q))&&(!f||(f==='on')===(p.state!=='Unavailable')));
    $('#xn').textContent=rows.length+' nömrə';$('#xnote').hidden=S.managed;$('#xadd').hidden=!S.managed;
-   $('#xt').innerHTML='<thead><tr><th>Nömrə</th><th>Ad</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th><th></th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td><td>${p.managed?`<button class="s" data-ext="${esc(p.ext)}">Ayarlar</button>`:''}</td></tr>`).join('')||'<tr><td colspan="7" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>'}
+   put('#xt','<thead><tr><th>Nömrə</th><th>Ad</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th><th></th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td><td>${p.managed?`<button class="s" data-ext="${esc(p.ext)}">Ayarlar</button>`:''}</td></tr>`).join('')||'<tr><td colspan="7" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>')}
  },
  trunk:{title:'Xarici xətlər',icon:'link',html:`
   <div class="card" id="tk-off" hidden><div class="note" style="border:0">${OFFNOTE}</div></div>
@@ -1791,7 +1790,7 @@ const PAGES={
   update(){
    if(!S)return;
    $('#tk-off').hidden=S.routing;$('#tk-card').hidden=!T.managed;$('#rt-card').hidden=T.managed;
-   if(T.managed)$('#tk').innerHTML='<thead><tr><th>Ad</th><th>Nömrə</th><th>Server</th><th>Proksi</th><th>Vəziyyət</th><th></th></tr></thead><tbody>'+(T.trunks.map(t=>{const r=S.regs.find(r=>r.name===t.name);return `<tr><td><b>${esc(t.name)}</b></td><td class="num">${esc(t.number)}</td><td>${esc(t.server)}</td><td class="num">${esc(t.proxy)||'<span class="m">—</span>'}</td><td>${!t.register?'<span class="b off">Qeydiyyatsız</span>':r?badge(REG,r.status):'<span class="b off">Naməlum</span>'}</td><td><button class="s" data-n="${esc(t.name)}">Ayarlar</button></td></tr>`}).join('')||'<tr><td colspan="6" class="empty">Xarici xətt qurulmayıb.</td></tr>')+'</tbody>';
+   if(T.managed)put('#tk','<thead><tr><th>Ad</th><th>Nömrə</th><th>Server</th><th>Proksi</th><th>Vəziyyət</th><th></th></tr></thead><tbody>'+(T.trunks.map(t=>{const r=S.regs.find(r=>r.name===t.name);return `<tr><td><b>${esc(t.name)}</b></td><td class="num">${esc(t.number)}</td><td>${esc(t.server)}</td><td class="num">${esc(t.proxy)||'<span class="m">—</span>'}</td><td>${!t.register?'<span class="b off">Qeydiyyatsız</span>':r?badge(REG,r.status):'<span class="b off">Naməlum</span>'}</td><td><button class="s" data-n="${esc(t.name)}">Ayarlar</button></td></tr>`}).join('')||'<tr><td colspan="6" class="empty">Xarici xətt qurulmayıb.</td></tr>')+'</tbody>');
    $('#rt').innerHTML='<thead><tr><th>Xətt</th><th>Server</th><th>Vəziyyət</th></tr></thead><tbody>'+(S.regs.map(r=>`<tr><td><b>${esc(r.name)}</b></td><td>${esc(r.server)}</td><td>${badge(REG,r.status)}</td></tr>`).join('')||'<tr><td colspan="3" class="empty">Xarici xətt qurulmayıb.</td></tr>')+'</tbody>';
    if(D){const c=D.checks.filter(c=>c.title==='Provayder serverinə yol'||c.title==='Xarici xətt qeydiyyatı');$('#rp').innerHTML=c.map(check).join('')||'<div class="empty">Məlumat yoxdur.</div>'}
   }
@@ -1806,8 +1805,8 @@ const PAGES={
   update(){
    if(!R||!$('#ri'))return;$('#ro-off').hidden=R.managed;$('#ri-add').hidden=$('#ro-add').hidden=!R.managed;
    const nm=e=>{const x=R.exts.find(a=>a.ext===e)||{},p=S&&S.phones.find(a=>a.ext===e);return who(e,x.name||(p&&p.name)||'')};
-   $('#ri').innerHTML='<thead><tr><th>Xarici nömrə</th><th>Çalacaq daxili nömrə</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.inbound.map(r=>`<tr><td class="num"><b>${r.numbers.map(esc).join('</b>, <b>')}</b></td><td>${r.dest.map(nm).join(', ')}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="4" class="empty">Gələn zəng qaydası yoxdur.</td></tr>')+'</tbody>';
-   $('#ro').innerHTML='<thead><tr><th>Ad</th><th>Şablon</th><th>Nömrə necə dəyişir</th><th>Xətt</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.outbound.map(r=>`<tr><td>${esc(r.name)||'<span class="m">—</span>'}</td><td class="num"><b>${esc(r.pattern)}</b></td><td>${r.strip?'ilk '+r.strip+' rəqəm silinir':'silinmir'}${r.prepend?', əvvələ '+esc(r.prepend)+' yazılır':''}</td><td>${esc(r.trunk)}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Gedən zəng qaydası yoxdur.</td></tr>')+'</tbody>'}
+   put('#ri','<thead><tr><th>Xarici nömrə</th><th>Çalacaq daxili nömrə</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.inbound.map(r=>`<tr><td class="num"><b>${r.numbers.map(esc).join('</b>, <b>')}</b></td><td>${r.dest.map(nm).join(', ')}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="4" class="empty">Gələn zəng qaydası yoxdur.</td></tr>')+'</tbody>');
+   put('#ro','<thead><tr><th>Ad</th><th>Şablon</th><th>Nömrə necə dəyişir</th><th>Xətt</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.outbound.map(r=>`<tr><td>${esc(r.name)||'<span class="m">—</span>'}</td><td class="num"><b>${esc(r.pattern)}</b></td><td>${r.strip?'ilk '+r.strip+' rəqəm silinir':'silinmir'}${r.prepend?', əvvələ '+esc(r.prepend)+' yazılır':''}</td><td>${esc(r.trunk)}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Gedən zəng qaydası yoxdur.</td></tr>')+'</tbody>')}
  },
  calls:{title:'Zənglər',icon:'phone',html:`
   <div class="card"><form class="bar" id="f">
