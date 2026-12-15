@@ -93,6 +93,7 @@ Set these in `/opt/smartsip/.env`, then run `sudo ./install.sh` again (extension
 | `SMARTSIP_AI_VOICE` | `Kore` | Prebuilt voice |
 | `SMARTSIP_AI_PROMPT` | generic office assistant, Azerbaijani | What the assistant is and knows |
 | `SMARTSIP_AI_GREETING` | greet and offer help | Instruction sent when the call connects |
+| `SMARTSIP_AI_WELCOME` | — | Welcome recording (absolute path without extension, 8 kHz mono WAV). While it plays and for 4 seconds after, the caller can dial a 3-digit extension; otherwise the assistant answers |
 | `SMARTSIP_AI_MAX_CALLS` | `3` | Simultaneous calls; further callers hear a busy tone |
 | `SMARTSIP_AI_MAX_SECONDS` | `600` | Longest call |
 

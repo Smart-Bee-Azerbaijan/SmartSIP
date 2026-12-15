@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.4.2'
+VERSION = '0.5.0'
 
 
 def env(name, default=None):
@@ -37,6 +37,8 @@ ASTERISK = env('ASTERISK_BIN', '/usr/sbin/asterisk')
 AI_EXT = (env('AI_EXTENSION') or '').strip() if os.environ.get('GEMINI_API_KEY', '').strip() else ''
 AI_PORT = int(env('AI_PORT') or 9092)
 AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
+# Salamlama yazısı (uzantısız yol): səslənəndə daxili nömrə yığmaq olar, yığılmasa AI cavab verir.
+AI_WELCOME = (env('AI_WELCOME') or '').strip()
 
 _lock = threading.Lock()
 _cache = {}
@@ -456,8 +458,13 @@ def render(rows):
               ' same => n,Dial(PJSIP/${EXTEN},25)', ' same => n,Hangup()']
     if AI_EXT:
         # L(): körpü dayansa belə xətt limitdən bir az sonra Asterisk tərəfindən bağlanır.
-        d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT, ' same => n,Answer()',
-              ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
+        d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT, ' same => n,Answer()']
+        if AI_WELCOME:
+            d += [' same => n,Read(SSEXT,%s,3,,1,4)' % AI_WELCOME,
+                  ' same => n,GotoIf($["${SSEXT}" = "" | "${SSEXT}" = "%s"]?ai)' % AI_EXT,
+                  ' same => n,GotoIf(${DIALPLAN_EXISTS(%s,${SSEXT},1)}?%s,${SSEXT},1)' % (DIAL_CONTEXT, DIAL_CONTEXT)]
+        d += [
+              ' same => n(ai),MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
               ' same => n,Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,L(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
               ' same => n,Hangup()']
     return '\n'.join(p) + '\n', '\n'.join(d) + '\n'
@@ -932,6 +939,9 @@ def sync_ai():
     """AI nömrəsi .env-də dəyişibsə, yaradılan dialplan-ı yeniləyir (panel işə düşəndə)."""
     if AI_EXT and not re.fullmatch(r'9\d{2}', AI_EXT):
         print('SMARTSIP_AI_EXTENSION 900–999 arasında olmalıdır; AI nömrəsi dəyişdirilmədi.', flush=True)
+        return
+    if AI_WELCOME and not re.fullmatch(r'/[A-Za-z0-9/_-]{1,200}', AI_WELCOME):
+        print('SMARTSIP_AI_WELCOME tam yol olmalıdır, uzantısız; AI nömrəsi dəyişdirilmədi.', flush=True)
         return
     try:
         if not managed():
