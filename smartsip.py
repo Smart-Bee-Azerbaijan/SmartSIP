@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.6.2'
+VERSION = '0.6.3'
 
 
 def env(name, default=None):
@@ -1943,7 +1943,7 @@ const PAGES={
    <div class="scroll"><table id="xt"></table></div></div>`,
   async edit(){let N;try{N=await get('/api/names')}catch(e){$('#xm').textContent='Adlar yüklənmədi: '+e.message;return}
    if(cur!=='ext')return;$('#xq').value='';$('#xs').value='';this.ed=false;this.update();this.ed=true;this.bar();
-   put('#xt','<thead><tr><th>Nömrə</th><th>Ad — şöbə və ya əməkdaş</th><th>Vəziyyət</th></tr></thead><tbody>'+S.phones.filter(p=>p.ext in N).map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td><input data-n="${esc(p.ext)}" maxlength="40" value="${esc(N[p.ext])}" placeholder="${esc(p.name||'məs. Satış şöbəsi')}" aria-label="${esc(p.ext)} nömrəsinin adı" style="width:100%;max-width:380px"></td><td>${badge(EP,p.state)}</td></tr>`).join('')+'</tbody>');
+   put('#xt','<thead><tr><th>Nömrə</th><th>Ad — şöbə və ya əməkdaş</th><th>Vəziyyət</th></tr></thead><tbody>'+S.phones.filter(p=>p.ext in N).map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td><input data-n="${esc(p.ext)}" maxlength="40" value="${esc(N[p.ext]||p.name)}" placeholder="məs. Satış şöbəsi" aria-label="${esc(p.ext)} nömrəsinin adı" style="width:100%;max-width:380px"></td><td>${badge(EP,p.state)}</td></tr>`).join('')+'</tbody>');
    const i=$('#xt input');if(i)i.focus()},
   bar(){const e=this.ed;$('#xcan').hidden=!e;$('#xed').textContent=e?'Yadda saxla':'Adları redaktə et';$('#xed').className=e?'p':'';$('#xq').disabled=$('#xs').disabled=e;$('#xm').textContent='';if(e)$('#xadd').hidden=true},
   async save(){const b=$('#xed'),names={};document.querySelectorAll('#xt input[data-n]').forEach(i=>names[i.dataset.n]=i.value);b.disabled=true;b.textContent='Tətbiq olunur…';$('#xm').textContent='';
