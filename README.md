@@ -17,6 +17,7 @@ A sidebar admin panel with these pages:
 - **Live calls** — who is talking to whom, and for how long.
 - **Call history** — search and filter the CDR by number, name, direction, result and date.
 - **Recordings** — play or download call recordings in the browser.
+- **AI voice assistant** (optional) — call an extension (900 by default) and talk to Google Gemini Live; it can be interrupted mid-sentence. See [AI assistant](#ai-assistant).
 - **Diagnostics** — one-click health check: Asterisk service, trunk registration, network path to the provider's SIP server, gateway, internet, DNS, time sync, power, temperature, disk and memory — each with a plain-language hint when something is wrong.
 - **System** — device model, OS, Asterisk version, IP addresses, load, memory and disk.
 - **Asterisk log** — the latest lines of the Asterisk message log, filterable by text and level.
@@ -78,6 +79,25 @@ Settings live in `/opt/smartsip/.env`; see [.env.example](.env.example). Restart
 | `SMARTSIP_STATE_DIR` | `/var/lib/smartsip` | SmartSIP database and config backups |
 | `SMARTSIP_ASTERISK_ETC` | `/etc/asterisk` | Asterisk configuration directory |
 
+## AI assistant
+
+`aibridge.py` (service `smartsip-ai`) connects a call to the [Gemini Live API](https://ai.google.dev/gemini-api/docs/live). Asterisk sends the audio to it over local RTP with the stock `UnicastRTP` channel, so no extra Asterisk module is needed. It listens on `127.0.0.1` only and makes one outgoing TLS connection per call; no router ports have to be opened.
+
+Set these in `/opt/smartsip/.env`, then run `sudo ./install.sh` again (extension management must be active, see `adopt` above):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GEMINI_API_KEY` | — | Gemini API key; empty = assistant off |
+| `SMARTSIP_AI_EXTENSION` | — (`900` in `.env.example`) | Extension to call, 900–999 |
+| `SMARTSIP_AI_MODEL` | `gemini-4-live` | Live model |
+| `SMARTSIP_AI_VOICE` | `Kore` | Prebuilt voice |
+| `SMARTSIP_AI_PROMPT` | generic office assistant, Azerbaijani | What the assistant is and knows |
+| `SMARTSIP_AI_GREETING` | greet and offer help | Instruction sent when the call connects |
+| `SMARTSIP_AI_MAX_CALLS` | `3` | Simultaneous calls; further callers hear a busy tone |
+| `SMARTSIP_AI_MAX_SECONDS` | `600` | Longest call |
+
+The caller's voice is sent to Google, and the call is recorded like any other. Token usage per call is written to `journalctl -u smartsip-ai`.
+
 ## Security
 
 SIP passwords are stored in SmartSIP's database (mode 600, owner `asterisk`) because Asterisk needs them in plain text in its configuration; anyone who can sign in to the panel can read them. Requests that change anything must come from the panel itself (custom header and same-origin check).
@@ -92,7 +112,8 @@ SmartSIP serves plain HTTP with Basic authentication. Keep it on a trusted LAN: 
 | 0.2 | **Extensions** — own database, generated config, create / edit / delete / reset passwords; every change backed up, validated and reloaded, with automatic rollback ✅ |
 | 0.3 | **Trunks and call routing** — SIP trunks, inbound routes (number → one or several extensions), outbound rules ✅ |
 | 0.3.x | Ring groups with strategies, IVR menus, time conditions, recording policy |
-| 0.4 | **Deeper diagnostics** — route and ARP trace to the provider, SIP trace, NAT check, failed-login report |
+| 0.4 | **AI assistant** — talk to Gemini Live from any extension ✅; next: answer inbound calls, transfer to a person |
+| 0.4.x | **Deeper diagnostics** — route and ARP trace to the provider, SIP trace, NAT check, failed-login report |
 | 0.5 | **System** — network and IP settings, hostname, time zone, TLS certificates, firewall, backup and restore |
 | 0.6 | **Installer** — bare OS to working PBX: installs or builds Asterisk, applies a sane default configuration, first-run wizard |
 | 0.7 | **Kubernetes** — container image and Helm chart to deploy Asterisk + SmartSIP on a cluster (host networking for SIP/RTP, persistent config and recordings) |

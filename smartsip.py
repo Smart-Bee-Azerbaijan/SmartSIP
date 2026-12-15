@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.3.2'
+VERSION = '0.4.0'
 
 
 def env(name, default=None):
@@ -33,6 +33,10 @@ CDR = env('CDR', '/var/log/asterisk/cdr-csv/Master.csv')
 MON = env('MONITOR', '/var/spool/asterisk/monitor')
 LOG = env('LOG', '/var/log/asterisk/messages')
 ASTERISK = env('ASTERISK_BIN', '/usr/sbin/asterisk')
+# AI köməkçi (aibridge.py): açar və nömrə verilibsə, dialplan-a əlavə olunur.
+AI_EXT = (env('AI_EXTENSION') or '').strip() if os.environ.get('GEMINI_API_KEY', '').strip() else ''
+AI_PORT = int(env('AI_PORT') or 9092)
+AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
 
 _lock = threading.Lock()
 _cache = {}
@@ -450,6 +454,12 @@ def render(rows):
         d += ['exten => %s,1,NoOp(SmartSIP: ${CALLERID(num)} -> ${EXTEN})' % e,
               ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
               ' same => n,Dial(PJSIP/${EXTEN},25)', ' same => n,Hangup()']
+    if AI_EXT:
+        # L(): körpü dayansa belə xətt limitdən bir az sonra Asterisk tərəfindən bağlanır.
+        d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT, ' same => n,Answer()',
+              ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
+              ' same => n,Dial(UnicastRTP/127.0.0.1:%d/c(slin16),10,L(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
+              ' same => n,Hangup()']
     return '\n'.join(p) + '\n', '\n'.join(d) + '\n'
 
 
@@ -916,6 +926,26 @@ def apply_change(action, target, mutate, verify, detail='', trunks=False):
     with _lock:
         for k in ('status', 'ext_names', 'diag'):
             _cache.pop(k, None)
+
+
+def sync_ai():
+    """AI nömrəsi .env-də dəyişibsə, yaradılan dialplan-ı yeniləyir (panel işə düşəndə)."""
+    if AI_EXT and not re.fullmatch(r'9\d{2}', AI_EXT):
+        print('SMARTSIP_AI_EXTENSION 900–999 arasında olmalıdır; AI nömrəsi dəyişdirilmədi.', flush=True)
+        return
+    try:
+        if not managed():
+            return
+        with closing(db()) as c:
+            want = render(c.execute('SELECT * FROM extensions').fetchall())[1]
+        if want == read_raw(GEN_DIAL):
+            return
+        there = lambda: 'SmartSIP AI:' in cli('dialplan show ' + DIAL_CONTEXT)
+        apply_change('ai', AI_EXT or '-', lambda c: None, lambda: there() == bool(AI_EXT),
+                     'AI köməkçi: ' + (AI_EXT or 'söndürülüb'))
+        print('AI nömrəsi dialplan-da yeniləndi: ' + (AI_EXT or 'söndürülüb'), flush=True)
+    except Exception as e:
+        print('AI nömrəsi yenilənmədi: %s' % e, flush=True)
 
 
 def need_routing():
@@ -1927,4 +1957,5 @@ if __name__ == '__main__':
             raise SystemExit('SMARTSIP_PASSWORD təyin edilməyib (bax: .env.example)')
         if os.path.exists(DB):
             migrate()
+            threading.Thread(target=sync_ai, daemon=True).start()
         ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()

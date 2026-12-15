@@ -1,0 +1,21 @@
+[Unit]
+Description=SmartSIP AI - voice assistant bridge between Asterisk and Gemini Live
+After=network-online.target asterisk.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=asterisk
+Group=asterisk
+EnvironmentFile=/opt/smartsip/.env
+ExecStart=/usr/bin/python3 -B /opt/smartsip/aibridge.py
+Restart=on-failure
+RestartSec=5
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

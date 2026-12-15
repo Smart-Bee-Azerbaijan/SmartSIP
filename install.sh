@@ -12,6 +12,7 @@ command -v python3 >/dev/null 2>&1 || { echo "python3 not found." >&2; exit 1; }
 
 mkdir -p "$DEST"
 install -o root -g root -m 644 "$SRC/smartsip.py" "$DEST/smartsip.py"
+install -o root -g root -m 644 "$SRC/aibridge.py" "$DEST/aibridge.py"
 mkdir -p "$DEST/migrations"
 install -o root -g root -m 644 "$SRC"/migrations/*.sql "$DEST/migrations/"
 # State owned by SmartSIP: its database + backups, and the config files it generates for Asterisk.
@@ -26,9 +27,17 @@ if [ ! -f "$DEST/.env" ]; then
 fi
 
 install -o root -g root -m 644 "$SRC/deploy/smartsip.service" /etc/systemd/system/smartsip.service
+install -o root -g root -m 644 "$SRC/deploy/smartsip-ai.service" /etc/systemd/system/smartsip-ai.service
 systemctl daemon-reload
 systemctl enable smartsip.service >/dev/null 2>&1
 systemctl restart smartsip.service
+# The AI assistant runs only when a Gemini API key is configured.
+if grep -q '^GEMINI_API_KEY=.' "$DEST/.env"; then
+  systemctl enable smartsip-ai.service >/dev/null 2>&1
+  systemctl restart smartsip-ai.service
+else
+  systemctl disable --now smartsip-ai.service >/dev/null 2>&1 || true
+fi
 sleep 2
 
 PORT=$(grep '^SMARTSIP_PORT=' "$DEST/.env" | cut -d= -f2)
