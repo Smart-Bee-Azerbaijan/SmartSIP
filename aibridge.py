@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from array import array
+from datetime import datetime, timedelta, timezone
 
 
 def env(name, default=''):
@@ -33,12 +34,20 @@ PROMPT = env('PROMPT', 'Sən ofisin telefon köməkçisisən. Azərbaycan dilind
                        'cümlə. Bilmədiyin şeyi uydurma, bilmədiyini de. Siyahı və simvol işlətmə, çünki cavabın səslə oxunur.')
 GREETING = env('GREETING', 'Zəng qoşuldu. Salam ver və necə kömək edə biləcəyini soruş.')
 
+TZ = timezone(timedelta(hours=int(os.environ.get('SMARTSIP_TZ_HOURS') or 4)))
+DAYS = ('bazar ertəsi', 'çərşənbə axşamı', 'çərşənbə', 'cümə axşamı', 'cümə', 'şənbə', 'bazar')
+
 HOST = 'generativelanguage.googleapis.com'
 PATH = '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
 TICK = 0.02                 # RTP paketi: 20 ms
 SAMPLES = 320               # 16 kHz-də 20 ms
 IDLE = 8.0                  # bu qədər paket gəlmirsə, zəng bitib
 SWAP = sys.byteorder == 'little'
+
+
+def instruction():
+    n = datetime.now(TZ)        # model tarixi özü bilmir
+    return '%s\n\nZəngin başladığı vaxt: %s, %s.' % (PROMPT, n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])
 
 
 def log(*a):
@@ -260,7 +269,7 @@ class Call(threading.Thread):
             'model': 'models/' + MODEL,
             'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
                 'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}}},
-            'systemInstruction': {'parts': [{'text': PROMPT}]},
+            'systemInstruction': {'parts': [{'text': instruction()}]},
             'realtimeInputConfig': {'automaticActivityDetection': {
                 'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW', 'silenceDurationMs': 500}},
             'contextWindowCompression': {'slidingWindow': {}},
