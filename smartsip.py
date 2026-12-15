@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 
 
 def env(name, default=None):
@@ -463,10 +463,16 @@ def render(rows):
             d += [' same => n,Read(SSEXT,%s,3,,1,4)' % AI_WELCOME,
                   ' same => n,GotoIf($["${SSEXT}" = "" | "${SSEXT}" = "%s"]?ai)' % AI_EXT,
                   ' same => n,GotoIf(${DIALPLAN_EXISTS(%s,${SSEXT},1)}?%s,${SSEXT},1)' % (DIAL_CONTEXT, DIAL_CONTEXT)]
-        d += [
-              ' same => n(ai),MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
-              ' same => n,Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,L(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
-              ' same => n,Hangup()']
+        # AI zəngi köçürmək istəyəndə SSNEXT-i yazır; əməkdaş cavab verməsə, zəng edən AI-a qayıdır (SSFAIL).
+        d += [' same => n(ai),MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
+              ' same => n(ask),Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,gL(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
+              ' same => n,GotoIf($["${SSNEXT}" = ""]?end)', ' same => n,Set(SSTO=${SSNEXT})', ' same => n,Set(SSNEXT=)',
+              ' same => n,Dial(PJSIP/${SSTO},25)', ' same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?end)',
+              ' same => n,Set(SSFAIL=${SSTO})', ' same => n,Goto(ask)', ' same => n(end),Hangup()']
+        # Heç bir qaydaya uyğun gəlməyən nömrə: AI salamlayır və nömrənin təyin edilmədiyini deyir.
+        for pat in ('_X', '_X.'):
+            d += ['exten => %s,1,NoOp(SmartSIP unknown: ${CALLERID(num)} -> ${EXTEN})' % pat, ' same => n,Answer()',
+                  ' same => n,Set(SSUNKNOWN=${FILTER(0-9,${EXTEN})})', ' same => n,Goto(%s,%s,ai)' % (DIAL_CONTEXT, AI_EXT)]
     return '\n'.join(p) + '\n', '\n'.join(d) + '\n'
 
 
@@ -958,6 +964,50 @@ def sync_ai():
         print('AI nömrəsi yenilənmədi: %s' % e, flush=True)
 
 
+def ai_get():
+    if not os.path.exists(DB):
+        return {'on': bool(AI_EXT), 'ext': AI_EXT, 'skills': [], 'messages': []}
+    with closing(db()) as c:
+        return {'on': bool(AI_EXT), 'ext': AI_EXT,
+                'skills': [dict(r) for r in c.execute('SELECT id, name, body, enabled, updated FROM ai_skills ORDER BY id')],
+                'messages': [dict(r) for r in c.execute('SELECT * FROM ai_messages ORDER BY done, id DESC LIMIT 200')]}
+
+
+def skill_save(sid, d):
+    name, body = ' '.join(str(d.get('name') or '').split()), str(d.get('body') or '').replace('\r', '').strip()
+    if not 2 <= len(name) <= 60:
+        raise UserError('Ad 2–60 simvol olmalıdır.')
+    if not 10 <= len(body) <= 12000:
+        raise UserError('Mətn 10–12 000 simvol olmalıdır.')
+    on = 1 if d.get('enabled', True) else 0
+    with closing(db()) as c:
+        if c.execute('SELECT 1 FROM ai_skills WHERE name=? AND id<>?', (name, sid or 0)).fetchone():
+            raise UserError('Bu adda bacarıq artıq var.')
+        if sid is None:
+            c.execute('INSERT INTO ai_skills(name, body, enabled, created, updated) VALUES(?,?,?,?,?)', (name, body, on, now_s(), now_s()))
+        elif not c.execute('UPDATE ai_skills SET name=?, body=?, enabled=?, updated=? WHERE id=?', (name, body, on, now_s(), sid)).rowcount:
+            raise UserError('Bacarıq tapılmadı.')
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'ai-skill', name, 'yadda saxlanıldı'))
+    return {'ok': True}
+
+
+def skill_delete(sid):
+    with closing(db()) as c:
+        r = c.execute('SELECT name FROM ai_skills WHERE id=?', (sid,)).fetchone()
+        if not r:
+            raise UserError('Bacarıq tapılmadı.')
+        c.execute('DELETE FROM ai_skills WHERE id=?', (sid,))
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'ai-skill', r['name'], 'silindi'))
+    return {'ok': True}
+
+
+def message_done(mid, d):
+    with closing(db()) as c:
+        if not c.execute('UPDATE ai_messages SET done=? WHERE id=?', (1 if d.get('done') else 0, mid)).rowcount:
+            raise UserError('Mesaj tapılmadı.')
+    return {'ok': True}
+
+
 def need_routing():
     if not routing_managed():
         raise UserError('Xətlərin və yönləndirmənin idarəsi aktiv deyil.')
@@ -1445,6 +1495,10 @@ WRITE_ROUTES = [
     ('POST', r'/api/outbound', lambda m, d: outbound_save(None, d)),
     ('PUT', r'/api/outbound/(\d+)', lambda m, d: outbound_save(int(m.group(1)), d)),
     ('DELETE', r'/api/outbound/(\d+)', lambda m, d: route_delete('outbound_rules', int(m.group(1)))),
+    ('POST', r'/api/ai/skills', lambda m, d: skill_save(None, d)),
+    ('PUT', r'/api/ai/skills/(\d+)', lambda m, d: skill_save(int(m.group(1)), d)),
+    ('DELETE', r'/api/ai/skills/(\d+)', lambda m, d: skill_delete(int(m.group(1)))),
+    ('PUT', r'/api/ai/messages/(\d+)', lambda m, d: message_done(int(m.group(1)), d)),
 ]
 
 
@@ -1523,6 +1577,8 @@ class H(BaseHTTPRequestHandler):
                 self.send(200, trunk_get(u.path.rsplit('/', 1)[1]))
             elif u.path == '/api/routes':
                 self.send(200, routes_get())
+            elif u.path == '/api/ai':
+                self.send(200, ai_get())
             elif u.path == '/api/audit':
                 self.send(200, audit_list())
             elif re.fullmatch(r'/api/extensions/\d+', u.path):
@@ -1547,7 +1603,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(403, {'error': 'Sorğu rədd edildi.'})
         try:
             n = int(self.headers.get('Content-Length') or 0)
-            data = json.loads(self.rfile.read(n).decode('utf-8')) if 0 < n <= 10000 else {}
+            data = json.loads(self.rfile.read(n).decode('utf-8')) if 0 < n <= 60000 else {}
             if not isinstance(data, dict):
                 raise ValueError
         except ValueError:
@@ -1724,10 +1780,10 @@ const DISP={'ANSWERED':['Cavablandı','ok'],'NO ANSWER':['Cavabsız','warn'],'BU
 const DIR={in:'Gələn',out:'Gedən',int:'Daxili'};
 const badge=(m,k)=>{const v=m[k]||[k,'off'];return `<span class="b ${v[1]}">${esc(v[0])}</span>`};
 const who=(n,name)=>esc(n)+(name?` <small>${esc(name)}</small>`:'');
-const ICON={home:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.900 1.900 6.500 5.500"/><path d="M16 5a3.500 3.500 0 010 6.500M18.500 14.800c1.700.800 2.700 2.500 3 5.200"/>',link:'<path d="M10 14a4.500 4.500 0 006.400 0l3-3a4.500 4.500 0 00-6.400-6.400l-1 1"/><path d="M14 10a4.500 4.500 0 00-6.400 0l-3 3a4.500 4.500 0 006.400 6.400l1-1"/>',phone:'<path d="M5 3h4l2 5-2.500 1.500a11 11 0 006 6L16 13l5 2v4a2 2 0 01-2 2A16 16 0 013 5a2 2 0 012-2z"/>',pulse:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',list:'<path d="M8 6h13M8 12h13M8 18h13M3.500 6h.010M3.500 12h.010M3.500 18h.010"/>',route:'<circle cx="5" cy="6" r="2.500"/><circle cx="19" cy="18" r="2.500"/><path d="M7.500 6H15a3 3 0 010 6H9a3 3 0 000 6h7.500"/>'};
+const ICON={home:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.900 1.900 6.500 5.500"/><path d="M16 5a3.500 3.500 0 010 6.500M18.500 14.800c1.700.800 2.700 2.500 3 5.200"/>',link:'<path d="M10 14a4.500 4.500 0 006.400 0l3-3a4.500 4.500 0 00-6.400-6.400l-1 1"/><path d="M14 10a4.500 4.500 0 00-6.400 0l-3 3a4.500 4.500 0 006.400 6.400l1-1"/>',phone:'<path d="M5 3h4l2 5-2.500 1.500a11 11 0 006 6L16 13l5 2v4a2 2 0 01-2 2A16 16 0 013 5a2 2 0 012-2z"/>',pulse:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',list:'<path d="M8 6h13M8 12h13M8 18h13M3.500 6h.010M3.500 12h.010M3.500 18h.010"/>',bot:'<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M9 13v2M15 13v2M2 13v3M22 13v3"/>',route:'<circle cx="5" cy="6" r="2.500"/><circle cx="19" cy="18" r="2.500"/><path d="M7.500 6H15a3 3 0 010 6H9a3 3 0 000 6h7.500"/>'};
 const svg=k=>`<svg viewBox="0 0 24 24">${ICON[k]}</svg>`;
 const put=(q,h)=>{const e=$(q);if(e&&e._h!==h){e.innerHTML=h;e._h=h}};
-let S=null,D=null,cur=null,tick=0,T={managed:false,trunks:[],transports:[]},R=null;
+let S=null,D=null,A=null,cur=null,tick=0,T={managed:false,trunks:[],transports:[]},R=null;
 const OFFNOTE='Xətlərin və yönləndirmənin idarəsi hələ aktiv deyil. Mövcud qaydaları SmartSIP-ə keçirmək üçün serverdə bir dəfə icra edin: <code>sudo python3 /opt/smartsip/smartsip.py adopt</code> (əvvəlcə nə dəyişəcəyini görmək üçün sonuna <code>--dry-run</code> əlavə edin).';
 async function get(u){const r=await fetch(u);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
 async function send(m,u,b){const r=await fetch(u,{method:m,headers:{'Content-Type':'application/json','X-SmartSIP':'1'},body:JSON.stringify(b||{})});
@@ -1803,6 +1859,17 @@ function outDlg(id){const x=id?R.outbound.find(r=>r.id===id):{name:'',pattern:''
  $('#f-ok').onclick=e=>run(e.target,()=>id?send('PUT','/api/outbound/'+id,body()):send('POST','/api/outbound',body()));
  delBtn('qayda',()=>send('DELETE','/api/outbound/'+id))}
 
+function skillDlg(id){const x=id?A.skills.find(s=>s.id===id):{name:'',body:'',enabled:1};if(!x)return;
+ dlg(`<h2>${id?'Bacarıq':'Yeni bacarıq'}</h2><div class="bd">
+  <label>Ad<input id="f-name" maxlength="60" value="${esc(x.name)}" placeholder="məs. Şirkət haqqında"></label>
+  <label>AI nə bilməli və necə davranmalıdır<textarea id="f-body" rows="14" maxlength="12000" style="width:100%;resize:vertical;font:inherit;line-height:1.45;padding:10px 12px;border:1px solid var(--edge);border-radius:8px;background:transparent;color:inherit">${esc(x.body)}</textarea></label>
+  <label class="c"><input type="checkbox" id="f-on"${x.enabled?' checked':''}> Aktivdir</label>
+  <div class="hint">Adi mətnlə yazın: xidmətlər, qiymətlər, iş saatları, tez-tez verilən suallar, nəyi deməməli. Növbəti zəngdən işləyir. Məxfi məlumat yazmayın: zəng edən istənilən adam onu soruşa bilər.</div>
+  ${foot(id)}`);
+ $('#f-x').onclick=closeDlg;const body=()=>({name:val('f-name'),body:$('#f-body').value,enabled:$('#f-on').checked});
+ $('#f-ok').onclick=e=>run(e.target,()=>id?send('PUT','/api/ai/skills/'+id,body()):send('POST','/api/ai/skills',body()));
+ delBtn('bacarıq',()=>send('DELETE','/api/ai/skills/'+id))}
+
 const PAGES={
  dash:{title:'İcmal',icon:'home',html:`
   <div class="tiles">
@@ -1875,6 +1942,19 @@ const PAGES={
    const nm=e=>{const x=R.exts.find(a=>a.ext===e)||{},p=S&&S.phones.find(a=>a.ext===e);return who(e,x.name||(p&&p.name)||'')};
    put('#ri','<thead><tr><th>Xarici nömrə</th><th>Çalacaq daxili nömrə</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.inbound.map(r=>`<tr><td class="num"><b>${r.numbers.map(esc).join('</b>, <b>')}</b></td><td>${r.dest.map(nm).join(', ')}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="4" class="empty">Gələn zəng qaydası yoxdur.</td></tr>')+'</tbody>');
    put('#ro','<thead><tr><th>Ad</th><th>Şablon</th><th>Nömrə necə dəyişir</th><th>Xətt</th><th>Gözləmə</th><th></th></tr></thead><tbody>'+(R.outbound.map(r=>`<tr><td>${esc(r.name)||'<span class="m">—</span>'}</td><td class="num"><b>${esc(r.pattern)}</b></td><td>${r.strip?'ilk '+r.strip+' rəqəm silinir':'silinmir'}${r.prepend?', əvvələ '+esc(r.prepend)+' yazılır':''}</td><td>${esc(r.trunk)}</td><td class="num">${r.timeout} san</td><td><button class="s" data-id="${r.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Gedən zəng qaydası yoxdur.</td></tr>')+'</tbody>')}
+ },
+ ai:{title:'AI köməkçi',icon:'bot',html:`
+  <div class="card"><div class="note" style="border:0" id="ai-n">Yüklənir…</div></div>
+  <div class="card"><h2>Mesajlar <small>AI-ın zəng edənlərdən götürdüyü</small></h2><div class="scroll"><table id="ai-m"></table></div></div>
+  <div class="card"><h2>Bacarıqlar <small>AI-ın bildiyi məlumat və qaydalar</small><span class="sp"></span><button class="p s" id="ai-add">+ Yeni bacarıq</button></h2><div class="scroll"><table id="ai-s"></table></div></div>`,
+  enter(){this.reload();$('#ai-add').onclick=()=>skillDlg();$('#ai-s').onclick=e=>{const b=e.target.closest('button[data-id]');if(b)skillDlg(+b.dataset.id)};
+   $('#ai-m').onclick=async e=>{const b=e.target.closest('button[data-id]');if(!b)return;b.disabled=true;try{await send('PUT','/api/ai/messages/'+b.dataset.id,{done:!+b.dataset.done})}catch(x){}this.reload()}},
+  async reload(){try{A=await get('/api/ai');if(cur==='ai')this.draw()}catch(e){}},
+  update(){if(tick%3===0)this.reload()},
+  draw(){if(!$('#ai-s'))return;
+   put('#ai-n',A.on?`AI köməkçi aktivdir: <b>${esc(A.ext)}</b> nömrəsinə zəng edin. Suallara cavab verir, zəngi əməkdaşa köçürür və mesaj götürür.`:'AI köməkçi söndürülüb. Aktivləşdirmək üçün serverdə <code>/opt/smartsip/.env</code> faylında <code>GEMINI_API_KEY</code> və <code>SMARTSIP_AI_EXTENSION</code> yazın.');
+   put('#ai-m','<thead><tr><th>Vaxt</th><th>Kim</th><th>Geri zəng</th><th>Mesaj</th><th></th></tr></thead><tbody>'+(A.messages.map(m=>`<tr><td class="num">${esc(m.at)}</td><td>${esc(m.name)||'<span class="m">—</span>'}${m.caller?` <small>${esc(m.caller)}</small>`:''}</td><td class="num">${esc(m.phone||m.caller)}</td><td style="white-space:normal">${esc(m.body)}</td><td><button class="s" data-id="${m.id}" data-done="${m.done}">${m.done?'Yenidən aç':'Həll olundu'}</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Mesaj yoxdur.</td></tr>')+'</tbody>');
+   put('#ai-s','<thead><tr><th>Ad</th><th>Vəziyyət</th><th>Həcm</th><th>Son dəyişiklik</th><th></th></tr></thead><tbody>'+(A.skills.map(s=>`<tr><td><b>${esc(s.name)}</b></td><td><span class="b ${s.enabled?'ok':'off'}">${s.enabled?'Aktiv':'Söndürülüb'}</span></td><td class="num">${s.body.length} simvol</td><td class="num">${esc(s.updated)}</td><td><button class="s" data-id="${s.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Hələ bacarıq yoxdur: AI şirkət haqqında heç nə bilmir.</td></tr>')+'</tbody>')}
  },
  calls:{title:'Zənglər',icon:'phone',html:`
   <div class="card"><form class="bar" id="f">

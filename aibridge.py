@@ -10,14 +10,18 @@ import collections
 import json
 import math
 import os
+import re
 import select
 import socket
+import sqlite3
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
 from array import array
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from operator import mul
 
@@ -36,6 +40,10 @@ PROMPT = env('PROMPT', 'Sən ofisin telefon köməkçisisən. Azərbaycan dilind
                        'cümlə. Bilmədiyin şeyi uydurma, bilmədiyini de. Siyahı və simvol işlətmə, çünki cavabın səslə oxunur.')
 GREETING = env('GREETING', 'Zəng qoşuldu. Salam ver və necə kömək edə biləcəyini soruş.')
 
+DB = os.path.join(os.environ.get('SMARTSIP_STATE_DIR') or '/var/lib/smartsip', 'smartsip.db')
+ASTERISK = os.environ.get('SMARTSIP_ASTERISK_BIN') or '/usr/sbin/asterisk'
+AI_EXT = env('EXTENSION')
+
 TZ = timezone(timedelta(hours=int(os.environ.get('SMARTSIP_TZ_HOURS') or 4)))
 DAYS = ('bazar ertəsi', 'çərşənbə axşamı', 'çərşənbə', 'cümə axşamı', 'cümə', 'şənbə', 'bazar')
 
@@ -47,9 +55,54 @@ IDLE = 8.0                  # bu qədər paket gəlmirsə, zəng bitib
 SWAP = sys.byteorder == 'little'
 
 
-def instruction():
+RULES = """Zəng qaydaları:
+- Şirkət haqqında yalnız aşağıdakı bacarıqlarda yazılanları de. Orada olmayanı uydurma: bilmədiyini de və mesaj götürməyi təklif et.
+- Qiymət və telefon nömrəsini dəqiq, yazıldığı kimi de; nömrəni aydın, hissə-hissə oxu.
+- Zəng edən əməkdaş və ya şöbə istəsə, transfer_call ilə köçür. Kimə lazım olduğu aydın deyilsə, əvvəl soruş. Siyahını başdan-ayağa oxuma.
+- Mesaj qoymaq və ya geri zəng istəsə, adını, nömrəsini və mövzunu soruş, təkrar edib təsdiqlət, sonra take_message çağır. Alət uğurlu cavab verməyincə «yazdım» demə.
+- Söhbət bitəndə və zəng edən sağollaşanda sağollaş və end_call çağır."""
+
+
+def rows(sql):
+    try:
+        with closing(sqlite3.connect('file:%s?mode=ro' % DB, uri=True, timeout=3)) as c:
+            return c.execute(sql).fetchall()
+    except sqlite3.Error as e:
+        log('baza oxunmadı: %s' % e)
+        return []
+
+
+def instruction(exts):
+    """Hər zəngdə yenidən yığılır: paneldəki dəyişiklik növbəti zəngdə işləyir."""
     n = datetime.now(TZ)        # model tarixi özü bilmir
-    return '%s\n\nZəngin başladığı vaxt: %s, %s.' % (PROMPT, n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])
+    out = [PROMPT, RULES, 'Zəngin başladığı vaxt: %s, %s.' % (n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])]
+    if exts:
+        out.append('Köçürmək mümkün olan daxili nömrələr:\n' + '\n'.join('%s — %s' % (e, x or 'adsız') for e, x in exts.items()))
+    out += ['# Bacarıq: %s\n%s' % r for r in rows('SELECT name, body FROM ai_skills WHERE enabled=1 ORDER BY id')]
+    return '\n\n'.join(out)
+
+
+def tools(exts):
+    def fn(name, desc, props, need):
+        f = {'name': name, 'description': desc}
+        if props:
+            f['parameters'] = {'type': 'OBJECT', 'properties': {k: {'type': 'STRING', 'description': v} for k, v in props.items()},
+                               'required': need}
+        return f
+    out = [fn('take_message', 'Zəng edənin mesajını ofis üçün yadda saxlayır.', {
+               'name': 'Zəng edənin adı', 'phone': 'Geri zəng üçün nömrə', 'message': 'Mesajın qısa məzmunu'}, ['message']),
+           fn('end_call', 'Sağollaşandan sonra zəngi bitirir.', {}, [])]
+    if exts:
+        out.append(fn('transfer_call', 'Zəngi əməkdaşın daxili nömrəsinə köçürür.', {'extension': 'Daxili nömrə, siyahıdan'}, ['extension']))
+    return [{'functionDeclarations': out}]
+
+
+def asterisk(cmd):
+    try:
+        return subprocess.run([ASTERISK, '-rx', cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=5).stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
 
 
 def log(*a):
@@ -255,6 +308,67 @@ class Call(threading.Thread):
         self.ws = self.handle = None
         self.ready = self.greeted = self.moving = self.answered = False
         self.tokens = collections.Counter()
+        self.chan = self.peer = self.caller = self.failed = self.unknown = ''
+        self.after = None                               # (əməl, nömrə, son vaxt): səs bitəndən sonra icra olunur
+        self.turn_over = self.quiet = False
+        self.exts = {}
+        self.finder = threading.Thread(target=self.find_channel, daemon=True)
+
+    # Asterisk kanalları
+    def find_channel(self):
+        """RTP portuna görə bu zəngin kanallarını və zəng edənin nömrəsini tapır."""
+        for _ in range(5):
+            chans = [l.split('!') for l in asterisk('core show channels concise').splitlines() if l.count('!') > 7]
+            for c in chans:
+                if not c[0].startswith('UnicastRTP/'):
+                    continue
+                info = asterisk('core show channel ' + c[0])
+                peer = re.search(r'^BRIDGEPEER=(\S+)', info, re.M)
+                if re.search(r'^UNICASTRTP_LOCAL_PORT=%d\s*$' % self.addr[1], info, re.M) and peer:
+                    self.chan, self.peer = c[0], peer.group(1)
+                    self.caller = next((x[7] for x in chans if x[0] == self.peer), '')
+                    var = dict(re.findall(r'^(SSFAIL|SSUNKNOWN)=(\d+)', asterisk('core show channel ' + self.peer), re.M))
+                    self.failed, self.unknown = var.get('SSFAIL', ''), var.get('SSUNKNOWN', '')
+                    return
+            time.sleep(0.3)
+
+    def tool(self, name, a):
+        text = lambda k, n: ' '.join(str(a.get(k) or '').split())[:n]
+        if name == 'take_message':
+            if not text('message', 1000):
+                return {'error': 'Mesaj boşdur, mövzunu soruş.'}
+            try:
+                with closing(sqlite3.connect(DB, timeout=5)) as c, c:
+                    c.execute('INSERT INTO ai_messages(at, caller, name, phone, body) VALUES(?,?,?,?,?)', (
+                        datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), self.caller, text('name', 80), text('phone', 40),
+                        text('message', 1000)))
+            except sqlite3.Error as e:
+                log('zəng %d: mesaj yazılmadı: %s' % (self.addr[1], e))
+                return {'error': 'Mesaj yadda saxlanmadı. Üzr istə və sonra zəng etməsini xahiş et.'}
+            return {'result': 'Mesaj yadda saxlanıldı.'}
+        if name == 'transfer_call':
+            e = re.sub(r'\D', '', text('extension', 10))
+            if e not in self.exts:
+                return {'error': 'Belə daxili nömrə yoxdur.'}
+            if not self.peer:
+                return {'error': 'Köçürmə hazırda alınmır. Mesaj götürməyi təklif et.'}
+            self.after = ('transfer', e, time.monotonic() + 10)
+            self.turn_over = False
+            return {'result': 'Köçürülür. Yalnız qısa de ki, birləşdirirsən.'}
+        if name == 'end_call':
+            self.after = ('end', '', time.monotonic() + 8)
+            self.turn_over = False
+            return {'result': 'Zəng bitir. Hələ sağollaşmamısansa, bir-iki sözlə sağollaş.'}
+        return {'error': 'Belə alət yoxdur.'}
+
+    def finish(self):
+        what, e, _ = self.after
+        self.quiet = True
+        if what == 'transfer':
+            asterisk('dialplan set chanvar %s SSNEXT %s' % (self.peer, e))
+        if self.chan:
+            asterisk('channel request hangup ' + self.chan)
+        return 'köçürüldü: ' + e if what == 'transfer' else 'AI bitirdi'
 
     # Asterisk tərəfi
     def rtp_out(self):
@@ -273,12 +387,14 @@ class Call(threading.Thread):
     # Gemini tərəfi
     def connect(self):
         self.ready = self.moving = False
+        self.exts = {e: n for e, n in rows('SELECT ext, name FROM extensions ORDER BY ext') if e not in (self.caller, AI_EXT)}
         self.ws = WebSocket(HOST, PATH, [('x-goog-api-key', KEY)])
         self.ws.send({'setup': {
             'model': 'models/' + MODEL,
             'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
                 'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}}},
-            'systemInstruction': {'parts': [{'text': instruction()}]},
+            'systemInstruction': {'parts': [{'text': instruction(self.exts)}]},
+            'tools': tools(self.exts),
             'realtimeInputConfig': {'automaticActivityDetection': {
                 'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW', 'silenceDurationMs': 500}},
             'contextWindowCompression': {'slidingWindow': {}},
@@ -300,7 +416,16 @@ class Call(threading.Thread):
             self.ready = True
             if not self.greeted:
                 self.greeted = True
-                self.ws.send({'realtimeInput': {'text': GREETING}})
+                self.finder.join(1.5)
+                text = GREETING
+                if self.failed:
+                    text = ('Zəng edəni %s nömrəsinə köçürmüşdün, amma cavab verən olmadı və o yenidən səninlədir. Salam vermə: '
+                            'üzr istə, cavab verilmədiyini de və mesaj götürməyi təklif et.' % self.failed)
+                elif self.unknown:
+                    text = ('Zəng edən təyin edilməmiş nömrə yığıb və salamlama yazısını eşitməyib. Salam ver, şirkəti təqdim et '
+                            'və bunu de: «Zəng etdiyiniz %s daxili nömrəsi təyin edilməyib.» Sonra necə kömək edə biləcəyini '
+                            'soruş.' % ' '.join(self.unknown))
+                self.ws.send({'realtimeInput': {'text': text}})
         c = m.get('serverContent') or {}
         if c.get('interrupted'):                        # zəng edən sözünü kəsdi: növbədəki səsi at
             self.out.clear()
@@ -314,6 +439,16 @@ class Call(threading.Thread):
         h = m.get('sessionResumptionUpdate') or {}
         if h.get('resumable') and h.get('newHandle'):
             self.handle = h['newHandle']
+        if c.get('turnComplete'):
+            self.turn_over = True
+        calls = (m.get('toolCall') or {}).get('functionCalls') or []
+        if calls:
+            done = []
+            for f in calls:
+                r = self.tool(f.get('name'), f.get('args') or {})
+                log('zəng %d: %s → %s' % (self.addr[1], f.get('name'), 'xəta' if 'error' in r else 'ok'))
+                done.append({'id': f.get('id'), 'name': f.get('name'), 'response': r})
+            self.ws.send({'toolResponse': {'functionResponses': done}})
         if 'goAway' in m:
             self.moving = True
         u = m.get('usageMetadata') or {}
@@ -342,6 +477,8 @@ class Call(threading.Thread):
                 if self.ready and time.monotonic() - began > 30:
                     fails = 0
                 self.send_mic()
+                if self.after and (self.turn_over and not self.out or time.monotonic() > self.after[2]):
+                    return self.finish()
                 if self.moving and self.handle and not self.out:
                     self.ws.close()
                     self.ws = None
@@ -370,6 +507,7 @@ class Call(threading.Thread):
         why = 'limit dolub'
         try:
             if not self.refuse:
+                self.finder.start()
                 why = self.talk()
         except Exception as e:
             why = 'daxili xəta: %r' % e
@@ -381,7 +519,7 @@ class Call(threading.Thread):
             self.tokens['promptTokenCount'], self.tokens['responseTokenCount']))
         self.out.clear()
         while self.alive():                             # xətt hələ açıqdır: məşğul tonu
-            if not self.out:
+            if not self.out and not self.quiet:
                 self.out += BUSY
             self.rtp_out()
             time.sleep(TICK)

@@ -83,6 +83,8 @@ Settings live in `/opt/smartsip/.env`; see [.env.example](.env.example). Restart
 
 `aibridge.py` (service `smartsip-ai`) connects a call to the [Gemini Live API](https://ai.google.dev/gemini-api/docs/live). Asterisk sends the audio to it over local RTP with the stock `UnicastRTP` channel, so no extra Asterisk module is needed. It listens on `127.0.0.1` only and makes one outgoing TLS connection per call; no router ports have to be opened.
 
+On the **AI assistant** page you write *skills*: plain-text facts and rules (services, prices, opening hours, FAQ) that are added to the assistant's instructions from the next call on. During a call the assistant can also **transfer** the caller to an extension (if nobody answers within 25 seconds, the caller comes back to it), **take a message**, which then appears on the same page, and **hang up** after saying goodbye. Dialling a number that matches no extension and no rule also reaches the assistant, which says that the number is not assigned and offers help. Anything in a skill can be told to any caller, so keep secrets out.
+
 Set these in `/opt/smartsip/.env`, then run `sudo ./install.sh` again (extension management must be active, see `adopt` above):
 
 | Variable | Default | Meaning |
