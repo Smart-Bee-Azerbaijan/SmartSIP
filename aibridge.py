@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """SmartSIP AI körpüsü: Asterisk zəngini Gemini Live ilə danışdırır.
 
-Asterisk səsi Dial(UnicastRTP/127.0.0.1:<port>/c(slin16)) ilə bura göndərir. Hər zəng ayrı RTP portundan gəlir,
+Asterisk səsi Dial(UnicastRTP/127.0.0.1:<port>/c(slin)) ilə bura göndərir: 8 kHz L16. (slin16 olmaz: Asterisk 16 gələn
+RTP-də onun dinamik tipini tanımır və səsi atır.) Hər zəng ayrı RTP portundan gəlir,
 ona görə zənglər göndərən ünvana görə ayrılır. Yalnız standart kitabxana istifadə olunur.
 """
 import base64
@@ -18,6 +19,7 @@ import threading
 import time
 from array import array
 from datetime import datetime, timedelta, timezone
+from operator import mul
 
 
 def env(name, default=''):
@@ -40,7 +42,7 @@ DAYS = ('bazar ertəsi', 'çərşənbə axşamı', 'çərşənbə', 'cümə axş
 HOST = 'generativelanguage.googleapis.com'
 PATH = '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
 TICK = 0.02                 # RTP paketi: 20 ms
-SAMPLES = 320               # 16 kHz-də 20 ms
+SAMPLES = 160               # 8 kHz-də 20 ms
 IDLE = 8.0                  # bu qədər paket gəlmirsə, zəng bitib
 SWAP = sys.byteorder == 'little'
 
@@ -177,35 +179,42 @@ class WebSocket:
 
 # ---------------------------------------------------------------- Səs
 
-class Down24to16:
-    """24 kHz → 16 kHz: hər 3 nümunədən 2-si, yüngül yumşaltma ilə. Parçalar arasında qalığı saxlayır."""
+def lowpass(taps=21, cut=3600 / 24000):
+    """Hemminq pəncərəli süzgəc: 4 kHz-dən yuxarı səslər 8 kHz-də küyə çevrilməsin."""
+    m = (taps - 1) / 2
+    h = [(2 * cut if i == m else math.sin(2 * math.pi * cut * (i - m)) / (math.pi * (i - m))) *
+         (0.54 - 0.46 * math.cos(2 * math.pi * i / (taps - 1))) for i in range(taps)]
+    return [x / sum(h) for x in h]
+
+
+FIR = lowpass()
+
+
+class Down24to8:
+    """24 kHz → 8 kHz. Parçalar arasında qalığı saxlayır."""
 
     def __init__(self):
-        self.rest, self.prev = b'', 0
+        self.odd, self.x = b'', array('h', [0] * (len(FIR) - 1))
 
     def feed(self, data):
-        data = self.rest + data
-        cut = len(data) // 6 * 6
-        self.rest = data[cut:]
+        data = self.odd + data
+        cut = len(data) // 2 * 2
+        self.odd = data[cut:]
         a = array('h')
         a.frombytes(data[:cut])
-        if not a:
-            return b''
         if not SWAP:
             a.byteswap()
-        x, y, z = a[0::3], a[1::3], a[2::3]
-        before = array('h', [self.prev]) + z[:-1]
-        self.prev = z[-1]
-        out = array('h', bytes(len(x) * 4))
-        out[0::2] = array('h', [(p + 2 * q + r) >> 2 for p, q, r in zip(before, x, y)])
-        out[1::2] = array('h', [(q + r) >> 1 for q, r in zip(y, z)])
+        x, n = self.x + a, len(FIR)
+        count = max(0, (len(x) - n) // 3 + 1)
+        out = array('h', [max(-32768, min(32767, int(sum(map(mul, FIR, x[i:i + n]))))) for i in range(0, count * 3, 3)])
+        self.x = x[count * 3:]
         if SWAP:
             out.byteswap()      # RTP-də L16 böyük-endian olur
         return out.tobytes()
 
 
 def busy_tone():
-    a = array('h', [int(6000 * math.sin(2 * math.pi * 425 * i / 16000)) for i in range(5600)] + [0] * 5600)
+    a = array('h', [int(6000 * math.sin(2 * math.pi * 425 * i / 8000)) for i in range(2800)] + [0] * 2800)
     if SWAP:
         a.byteswap()
     return a.tobytes()
@@ -240,7 +249,7 @@ class Call(threading.Thread):
         self.mic = collections.deque(maxlen=150)        # ən çox 3 s: qoşulma vaxtı itən söz olmasın
         self.last = self.start_at = time.monotonic()
         self.out = bytearray()
-        self.down = Down24to16()
+        self.down = Down24to8()
         self.seq, self.ts = struct.unpack('!HI', os.urandom(6))
         self.my_ssrc = os.urandom(4)
         self.ws = self.handle = None
@@ -284,7 +293,7 @@ class Call(threading.Thread):
         if SWAP:
             a.byteswap()
         self.ws.send({'realtimeInput': {'audio': {'data': base64.b64encode(a.tobytes()).decode(),
-                                                  'mimeType': 'audio/pcm;rate=16000'}}})
+                                                  'mimeType': 'audio/pcm;rate=8000'}}})
 
     def on_message(self, m):
         if 'setupComplete' in m:

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.4.1'
+VERSION = '0.4.2'
 
 
 def env(name, default=None):
@@ -458,7 +458,7 @@ def render(rows):
         # L(): körpü dayansa belə xətt limitdən bir az sonra Asterisk tərəfindən bağlanır.
         d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT, ' same => n,Answer()',
               ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
-              ' same => n,Dial(UnicastRTP/127.0.0.1:%d/c(slin16),10,L(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
+              ' same => n,Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,L(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
               ' same => n,Hangup()']
     return '\n'.join(p) + '\n', '\n'.join(d) + '\n'
 
