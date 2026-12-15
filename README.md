@@ -13,7 +13,7 @@ A sidebar admin panel with these pages:
 
 - **Trunks** — every SIP trunk and whether its registration is up; **add, edit and delete trunks** (server, proxy, number, credentials, transport, registration on/off).
 - **Call routing** — **inbound routes** (which extensions ring for each external number; several extensions ring together) and **outbound rules** (dial pattern → strip digits → prepend prefix → trunk), with calls recorded from the start.
-- **Extensions** — state of each endpoint, the device IP and round-trip time; **create, rename, change the password of, and delete extensions** from the browser, with the settings a phone needs shown next to each one.
+- **Extensions** — state of each endpoint, the device IP and round-trip time; **create, rename, change the password of, and delete extensions** from the browser (names can be edited all at once in the table; the AI assistant uses them to transfer calls), with the settings a phone needs shown next to each one.
 - **Live calls** — who is talking to whom, and for how long.
 - **Call history** — search and filter the CDR by number, name, direction, result and date.
 - **Recordings** — play or download call recordings in the browser.

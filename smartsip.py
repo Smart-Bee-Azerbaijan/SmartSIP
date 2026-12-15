@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.6.1'
+VERSION = '0.6.2'
 
 
 def env(name, default=None):
@@ -579,6 +579,36 @@ def ext_update(ext, data):
     change('update', ext, lambda c: c.execute('UPDATE extensions SET name=?, password=?, updated=? WHERE ext=?',
                                               (name, pw, now_s(), ext)), ', '.join(what))
     return ext_get(ext)
+
+
+def names_get():
+    if not managed():
+        return {}
+    with closing(db()) as c:
+        return {r['ext']: r['name'] for r in c.execute('SELECT ext, name FROM extensions')}
+
+
+def names_save(d):
+    """Bir neçə nömrənin adını bir dəfəyə dəyişir: Asterisk yalnız bir dəfə yenilənir."""
+    cur, new = names_get(), d.get('names')
+    if not isinstance(new, dict):
+        raise UserError('Yanlış sorğu.')
+    diff = {}
+    for e, n in new.items():
+        if e not in cur:
+            raise UserError('%s nömrəsi tapılmadı.' % e)
+        try:
+            n = clean_name(n)
+        except UserError as x:
+            raise UserError('%s: %s' % (e, x))
+        if n != cur[e]:
+            diff[e] = n
+    if diff:
+        one = sorted(diff)[0]
+        change('update', one, lambda c: c.executemany('UPDATE extensions SET name=?, updated=? WHERE ext=?',
+                                                      [(n, now_s(), e) for e, n in diff.items()]),
+               'ad: ' + ', '.join(sorted(diff)))
+    return {'changed': len(diff)}
 
 
 def ext_delete(ext):
@@ -1484,6 +1514,7 @@ def adopt_routing(dry_run):
 
 WRITE_ROUTES = [
     ('POST', r'/api/extensions', lambda m, d: ext_create(d)),
+    ('PUT', r'/api/names', lambda m, d: names_save(d)),
     ('PUT', r'/api/extensions/(\d+)', lambda m, d: ext_update(m.group(1), d)),
     ('DELETE', r'/api/extensions/(\d+)', lambda m, d: ext_delete(m.group(1))),
     ('POST', r'/api/trunks', lambda m, d: trunk_create(d)),
@@ -1577,6 +1608,8 @@ class H(BaseHTTPRequestHandler):
                 self.send(200, trunk_get(u.path.rsplit('/', 1)[1]))
             elif u.path == '/api/routes':
                 self.send(200, routes_get())
+            elif u.path == '/api/names':
+                self.send(200, names_get())
             elif u.path == '/api/ai':
                 self.send(200, ai_get())
             elif u.path == '/api/audit':
@@ -1906,11 +1939,19 @@ const PAGES={
   <div class="card"><div class="note" id="xnote" hidden>Nömrələrin idarəsi hələ aktiv deyil. Mövcud nömrələri SmartSIP-ə keçirmək üçün serverdə bir dəfə icra edin: <code>sudo python3 /opt/smartsip/smartsip.py adopt</code> (əvvəlcə nə dəyişəcəyini görmək üçün sonuna <code>--dry-run</code> əlavə edin).</div>
    <div class="bar"><input id="xq" placeholder="Nömrə və ya ad" size="22">
    <select id="xs"><option value="">Hamısı</option><option value="on">Yalnız qoşulu</option><option value="off">Yalnız oflayn</option></select>
-   <span class="sp" style="flex:1"></span><small class="m" id="xn"></small><button class="p" id="xadd" hidden>+ Yeni nömrə</button></div>
+   <span class="sp" style="flex:1"></span><small class="m" id="xn"></small><small id="xm" style="color:var(--bad)"></small><button id="xcan" hidden>Ləğv et</button><button id="xed" hidden>Adları redaktə et</button><button class="p" id="xadd" hidden>+ Yeni nömrə</button></div>
    <div class="scroll"><table id="xt"></table></div></div>`,
-  enter(){$('#xq').oninput=$('#xs').onchange=()=>this.update();$('#xadd').onclick=extNew;$('#xt').onclick=e=>{const b=e.target.closest('button[data-ext]');if(b)extEdit(b.dataset.ext)}},
+  async edit(){let N;try{N=await get('/api/names')}catch(e){$('#xm').textContent='Adlar yüklənmədi: '+e.message;return}
+   if(cur!=='ext')return;$('#xq').value='';$('#xs').value='';this.ed=false;this.update();this.ed=true;this.bar();
+   put('#xt','<thead><tr><th>Nömrə</th><th>Ad — şöbə və ya əməkdaş</th><th>Vəziyyət</th></tr></thead><tbody>'+S.phones.filter(p=>p.ext in N).map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td><input data-n="${esc(p.ext)}" maxlength="40" value="${esc(N[p.ext])}" placeholder="${esc(p.name||'məs. Satış şöbəsi')}" aria-label="${esc(p.ext)} nömrəsinin adı" style="width:100%;max-width:380px"></td><td>${badge(EP,p.state)}</td></tr>`).join('')+'</tbody>');
+   const i=$('#xt input');if(i)i.focus()},
+  bar(){const e=this.ed;$('#xcan').hidden=!e;$('#xed').textContent=e?'Yadda saxla':'Adları redaktə et';$('#xed').className=e?'p':'';$('#xq').disabled=$('#xs').disabled=e;$('#xm').textContent='';if(e)$('#xadd').hidden=true},
+  async save(){const b=$('#xed'),names={};document.querySelectorAll('#xt input[data-n]').forEach(i=>names[i.dataset.n]=i.value);b.disabled=true;b.textContent='Tətbiq olunur…';$('#xm').textContent='';
+   try{await send('PUT','/api/names',{names});if(cur!=='ext')return;this.stop();loadStatus()}catch(e){if(cur==='ext'){$('#xm').textContent=e.message;b.textContent='Yadda saxla'}}b.disabled=false},
+  stop(){this.ed=false;this.bar();this.update()},
+  enter(){this.ed=false;$('#xed').onclick=()=>this.ed?this.save():this.edit();$('#xcan').onclick=()=>this.stop();$('#xt').onkeydown=e=>{if(!this.ed||e.target.tagName!=='INPUT')return;if(e.key==='Enter'){const a=[...document.querySelectorAll('#xt input')],n=a[a.indexOf(e.target)+1];n?n.focus():$('#xed').focus()}else if(e.key==='Escape')this.stop()};$('#xq').oninput=$('#xs').onchange=()=>this.update();$('#xadd').onclick=extNew;$('#xt').onclick=e=>{const b=e.target.closest('button[data-ext]');if(b)extEdit(b.dataset.ext)}},
   update(){
-   if(!S)return;const q=$('#xq').value.trim().toLowerCase(),f=$('#xs').value;
+   if(!S||this.ed)return;$('#xed').hidden=!S.managed;const q=$('#xq').value.trim().toLowerCase(),f=$('#xs').value;
    const rows=S.phones.filter(p=>(!q||(p.ext+' '+p.name).toLowerCase().includes(q))&&(!f||(f==='on')===(p.state!=='Unavailable')));
    $('#xn').textContent=rows.length+' nömrə';$('#xnote').hidden=S.managed;$('#xadd').hidden=!S.managed;
    put('#xt','<thead><tr><th>Nömrə</th><th>Ad</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th><th></th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td><td>${p.managed?`<button class="s" data-ext="${esc(p.ext)}">Ayarlar</button>`:''}</td></tr>`).join('')||'<tr><td colspan="7" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>')}
