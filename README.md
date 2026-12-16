@@ -85,6 +85,17 @@ Settings live in `/opt/smartsip/.env`; see [.env.example](.env.example). Restart
 
 On the **AI assistant** page you write *skills*: plain-text facts and rules (services, prices, opening hours, FAQ) that are added to the assistant's instructions from the next call on. During a call the assistant can also **transfer** the caller to an extension (if nobody answers within 25 seconds, the caller comes back to it), **take a message**, which then appears on the same page, and **hang up** after saying goodbye. Dialling a number that matches no extension and no rule also reaches the assistant, which says that the number is not assigned and offers help. Anything in a skill can be told to any caller, so keep secrets out.
 
+**Recorded answers.** To cut the cost of routine questions, put ready answers in a skill:
+
+```
+@address when the caller asks where the office is
+az: Ünvanımız …
+ru: Наш адрес …
+en: Our address is …
+```
+
+Each answer is voiced once (within a minute of saving, while no AI call is running) and then played from `/var/lib/smartsip/sounds/ai`. The model only picks the answer, so it costs about 20 output tokens, and the answer's text stays out of the instructions. The opening sentence, goodbye, transfer and "message saved" phrases are recorded the same way; override the last three with `@sagol`, `@kocurme` and `@mesaj`. Delete a file there to record it again.
+
 Set these in `/opt/smartsip/.env`, then run `sudo ./install.sh` again (extension management must be active, see `adopt` above):
 
 | Variable | Default | Meaning |
