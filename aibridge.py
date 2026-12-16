@@ -43,7 +43,6 @@ GREETING = env('GREETING', 'Zəng qoşuldu. Salam ver və necə kömək edə bil
 DB = os.path.join(os.environ.get('SMARTSIP_STATE_DIR') or '/var/lib/smartsip', 'smartsip.db')
 ASTERISK = os.environ.get('SMARTSIP_ASTERISK_BIN') or '/usr/sbin/asterisk'
 AI_EXT = env('EXTENSION')
-COMPANY = env('COMPANY')
 
 TZ = timezone(timedelta(hours=int(os.environ.get('SMARTSIP_TZ_HOURS') or 4)))
 DAYS = ('bazar ertəsi', 'çərşənbə axşamı', 'çərşənbə', 'cümə axşamı', 'cümə', 'şənbə', 'bazar')
@@ -424,8 +423,8 @@ class Call(threading.Thread):
                     text = ('Zəng edəni %s nömrəsinə köçürmüşdün, amma cavab verən olmadı və o yenidən səninlədir. Salam vermə: '
                             'üzr istə, cavab verilmədiyini de və mesaj götürməyi təklif et.' % self.failed)
                 elif self.unknown:
-                    text = ('Zəng qoşuldu. Yalnız bu cümlələri de və sus: «Salam%s! Zəng etdiyiniz %s daxili nömrəsi təyin '
-                            'edilməyib. Sizə necə kömək edə bilərəm?»' % (', ' + COMPANY if COMPANY else '', ' '.join(self.unknown)))
+                    text = ('Zəng edən mövcud olmayan %s daxili nömrəsini yığıb. Yalnız bu cümlələri olduğu kimi de və sus: «Salam. '
+                            'Yığdığınız daxili nömrə mövcud deyil. Kiminlə danışmaq istəyirdiniz?»' % self.unknown)
                 self.ws.send({'realtimeInput': {'text': text}})
         c = m.get('serverContent') or {}
         if c.get('interrupted'):                        # zəng edən sözünü kəsdi: növbədəki səsi at
