@@ -92,7 +92,7 @@ def tools(exts):
                                'required': need}
         return f
     out = [fn('take_message', 'Zəng edənin mesajını ofis üçün yadda saxlayır.', {
-               'name': 'Zəng edənin adı', 'phone': 'Geri zəng üçün nömrə', 'message': 'Mesajın qısa məzmunu'}, ['message']),
+               'name': 'Zəng edənin adı', 'phone': 'Geri zəng üçün nömrə', 'message': 'Mesajın qısa məzmunu. Söhbət hansı dildə olsa da, azərbaycanca yazılır'}, ['message']),
            fn('end_call', 'Sağollaşandan sonra zəngi bitirir.', {}, [])]
     if exts:
         out.append(fn('transfer_call', 'Zəngi əməkdaşın daxili nömrəsinə köçürür.', {'extension': 'Daxili nömrə, siyahıdan'}, ['extension']))
