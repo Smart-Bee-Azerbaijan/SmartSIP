@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SmartSIP AI körpüsü: Asterisk zəngini Gemini Live ilə danışdırır.
+"""SmartSIP AI körpüsü: Asterisk zəngini Gemini Live və ya ElevenLabs agenti ilə danışdırır.
 
 Asterisk səsi Dial(UnicastRTP/127.0.0.1:<port>/c(slin)) ilə bura göndərir: 8 kHz L16. (slin16 olmaz: Asterisk 16 gələn
 RTP-də onun dinamik tipini tanımır və səsi atır.) Hər zəng ayrı RTP portundan gəlir,
@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from array import array
 from contextlib import closing
@@ -33,6 +34,7 @@ def env(name, default=''):
 
 
 KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+AGENT = os.environ.get('ELEVENLABS_AGENT_ID', '').strip()      # yazılıbsa, Gemini əvəzinə ElevenLabs agenti danışır
 MODEL = env('MODEL', 'gemini-4-live')
 VOICE = env('VOICE', 'Kore')
 TTS = env('TTS_MODEL', 'gemini-3.8-flash-tts')      # hazır cavabları bir dəfə səsləndirir
@@ -42,6 +44,7 @@ MAX_SECONDS = int(env('MAX_SECONDS', '600'))
 PROMPT = env('PROMPT', 'Sən ofisin telefon köməkçisisən. Azərbaycan dilində, nəzakətli və qısa danış: bir cavabda bir-iki '
                        'cümlə. Bilmədiyin şeyi uydurma, bilmədiyini de. Siyahı və simvol işlətmə, çünki cavabın səslə oxunur.')
 GREETING = env('GREETING', 'Zəng qoşuldu. Salam ver və necə kömək edə biləcəyini soruş.')
+FIRST = env('FIRST_MESSAGE', 'Salam! Sizə necə kömək edə bilərəm?')     # ElevenLabs: ilk cümlə, olduğu kimi səslənir
 
 DB = os.path.join(os.environ.get('SMARTSIP_STATE_DIR') or '/var/lib/smartsip', 'smartsip.db')
 SAVED = os.path.join(os.path.dirname(DB), 'sounds', 'ai')   # yadda saxlanılmış səslər; fayl silinsə, yenidən yazılır
@@ -53,6 +56,7 @@ DAYS = ('bazar ertəsi', 'çərşənbə axşamı', 'çərşənbə', 'cümə axş
 
 HOST = 'generativelanguage.googleapis.com'
 PATH = '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
+ELEVEN = 'api.elevenlabs.io'
 TICK = 0.02                 # RTP paketi: 20 ms
 SAMPLES = 160               # 8 kHz-də 20 ms
 IDLE = 8.0                  # bu qədər paket gəlmirsə, zəng bitib
@@ -73,7 +77,7 @@ LANGS = ('az', 'ru', 'en')
 ANSWER = re.compile(r'^@(\w+)[ \t]+(.+)\n((?:(?:az|ru|en):.*(?:\n|$))+)', re.M)
 # Alətlərdən sonra deyilən standart cümlələr. Bacarıqda eyni adlı hazır cavab yazılsa, o işləyir.
 STANDARD = {
-    'mesaj': {'az': 'Qeyd etdim, əməkdaşımıza çatdıracağam.', 'ru': 'Записала, передам коллегам.',
+    'mesaj': {'az': 'Qeyd etdim, əməkdaşımıza çatdıracağam.', 'ru': 'Всё записано, передам коллегам.',
               'en': "Got it, I'll pass it on to our team."},
     'kocurme': {'az': 'Birləşdirirəm, xətdə qalın.', 'ru': 'Соединяю, оставайтесь на линии.', 'en': 'Connecting you now, please hold.'},
     'sagol': {'az': 'Zəng etdiyiniz üçün təşəkkür edirəm. Sağ olun!', 'ru': 'Спасибо за звонок. До свидания!',
@@ -424,6 +428,8 @@ def recorder():
 # ---------------------------------------------------------------- Zəng
 
 class Call(threading.Thread):
+    service = 'Gemini'
+
     def __init__(self, sock, addr, pt, ssrc, refuse=False):
         super().__init__(daemon=True)
         self.sock, self.addr, self.pt, self.ssrc, self.refuse = sock, addr, pt, ssrc, refuse
@@ -445,6 +451,7 @@ class Call(threading.Thread):
         self.clip = self.fresh = self.spoke = False     # növbədə hazır yazı var; yeni növbə başlayır; model bu növbədə danışıb
         self.more = False                               # alətdən sonra modelin özü də danışacaq
         self.key, self.rec, self.rec_text = '', None, ''
+        self.voiced = 0.0                               # zəng edənə son səs paketinin vaxtı
         self.finder = threading.Thread(target=self.find_channel, daemon=True)
 
     # Asterisk kanalları
@@ -536,6 +543,7 @@ class Call(threading.Thread):
             chunk = bytes(self.out[:SAMPLES * 2])
             del self.out[:SAMPLES * 2]
             chunk += bytes(SAMPLES * 2 - len(chunk))
+            self.voiced = time.monotonic()
         else:
             chunk = SILENCE
         self.seq, self.ts = (self.seq + 1) & 0xffff, (self.ts + SAMPLES) & 0xffffffff
@@ -644,6 +652,10 @@ class Call(threading.Thread):
         for k in ('promptTokenCount', 'responseTokenCount'):
             self.tokens[k] += u.get(k) or 0
 
+    def said_all(self):
+        """Son cümlə deyilib: zəngi bitirmək və ya köçürmək olar."""
+        return self.turn_over and not self.out
+
     def alive(self):
         return time.monotonic() - self.last < IDLE
 
@@ -656,33 +668,36 @@ class Call(threading.Thread):
                 if self.first is None:
                     self.first = self.opening()
                     tick = time.monotonic()
-                if self.ws is None:
+                if self.ws is None and not self.after:
                     self.connect()
                     began = tick = time.monotonic()
                 wait = tick - time.monotonic()
                 if wait > 0:
-                    select.select([self.ws], [], [], wait)
-                for m in self.ws.poll():
+                    select.select([self.ws], [], [], wait) if self.ws else time.sleep(wait)
+                for m in self.ws.poll() if self.ws else ():
                     self.on_message(m)
                 if not self.ready and time.monotonic() - began > 10:
                     raise WSClosed('setup cavabı gəlmədi')
                 if self.ready and time.monotonic() - began > 30:
                     fails = 0
-                self.send_mic()
-                if self.after and (self.turn_over and not self.out or time.monotonic() > self.after[2]):
+                if self.ws:
+                    self.send_mic()
+                if self.after and (self.said_all() or time.monotonic() > self.after[2]):
                     return self.finish()
-                if self.moving and self.handle and not self.out:
+                if self.ws and self.moving and self.handle and not self.out:
                     self.ws.close()
                     self.ws = None
                     continue
             except (OSError, WSClosed, ValueError) as e:
-                fails += 1
-                log('zəng %d: Gemini bağlantısı: %s' % (self.addr[1], e))
                 if self.ws:
                     self.ws.close()
                 self.ws = None
+                if self.after:                          # bağlantı artıq lazım deyil: növbədəki səs oxunub bitsin
+                    continue
+                fails += 1
+                log('zəng %d: %s bağlantısı: %s' % (self.addr[1], self.service, str(e).replace(AGENT or '\0', '***')))
                 if fails >= 3:
-                    return 'Gemini xətası'
+                    return self.service + ' xətası'
                 time.sleep(0.3 * fails)
                 tick = time.monotonic()
                 continue
@@ -719,13 +734,105 @@ class Call(threading.Thread):
             time.sleep(TICK)
 
 
+class ElevenCall(Call):
+    """ElevenLabs agenti. Səs, model və limitlər agentin öz ayarlarındadır (çıxış pcm_24000, giriş pcm_8000); təlimat və ilk cümlə
+    hər zəngdə buradan gedir, ona görə agentdə «System prompt» və «First message» üçün override açıq olmalıdır."""
+    service = 'ElevenLabs'
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.cut = 0                                    # bundan əvvəlki səs kəsilmiş cavabındır
+        self.history = []
+
+    def opening(self):
+        self.finder.join(1.5)
+        if self.failed:
+            return 'Üzr istəyirəm, %s nömrəsində cavab verən olmadı. Mesajınızı qeyd edim, əməkdaşımız sizə zəng etsin?' % ' '.join(self.failed)
+        if self.unknown:
+            return 'Salam. Yığdığınız daxili nömrə mövcud deyil. Kiminlə danışmaq istəyirdiniz?'
+        return FIRST
+
+    def connect(self):
+        self.ready, self.cut = False, 0
+        self.exts = {e: n for e, n in rows('SELECT ext, name FROM extensions ORDER BY ext') if e not in (self.caller, AI_EXT)}
+        texts, self.answers = skills()
+        ready = ['- %s: %s' % (a['when'], next(a[l] for l in LANGS if l in a)) for a in self.answers.values() if a['when']]
+        if ready:
+            texts.append('# Hazır cavablar\nSual uyğun gəlsə, bu cavabı zəng edənin dilində de.\n' + '\n'.join(ready))
+        text = instruction(self.exts, texts, {}) + ('\n\nRəqəmi və saatı həmişə sözlə yaz, çünki cavabın səslə oxunur: «saat on», «on iki otuz». '
+                                                    'Sağollaşanda eyni cavabda end_call da çağır, zəngi açıq qoyma.')
+        if not self.peer:
+            text += '\n\nBu zəngdə köçürmə alınmır: transfer_call çağırma, mesaj götürməyi təklif et.'
+        first = self.first
+        if self.history:                                # bağlantı zəngin ortasında qırılıb
+            first = 'Bağışlayın, səs kəsildi. Buyurun, davam edək.'
+            text += '\n\nZəng davam edir, yenidən salamlama. İndiyə qədərki söhbət:\n' + '\n'.join(self.history[-30:])
+        self.ws = WebSocket(ELEVEN, '/v1/convai/conversation?agent_id=' + urllib.parse.quote(AGENT), [])
+        self.ws.send({'type': 'conversation_initiation_client_data', 'conversation_config_override': {
+            'agent': {'first_message': first, 'prompt': {'prompt': text}}}})
+
+    def send_mic(self):
+        if not self.ready or len(self.mic) < 2:
+            return
+        a = array('h')
+        a.frombytes(b''.join(self.mic.popleft() for _ in range(len(self.mic))))
+        if SWAP:
+            a.byteswap()
+        self.ws.send({'user_audio_chunk': base64.b64encode(a.tobytes()).decode()})
+
+    def play(self, key, lang, result):
+        """Hazır yazılar başqa səslədir: cümləni agent özü deyir."""
+        a = self.answers[key]
+        return {'result': '%s İndi yalnız zəng edənin son cümləsinin dilində olanı de və sus. %s' % (
+            result, ' '.join('%s: «%s»' % (l, a[l]) for l in LANGS if l in a))}
+
+    def said_all(self):
+        return super().said_all() and time.monotonic() - self.voiced > 0.6
+
+    def on_message(self, m):
+        kind = m.get('type')
+        if kind == 'conversation_initiation_metadata':
+            f = m.get('conversation_initiation_metadata_event') or {}
+            if (f.get('agent_output_audio_format'), f.get('user_input_audio_format')) != ('pcm_24000', 'pcm_8000'):
+                raise ValueError('agentdə çıxış səsi pcm_24000, giriş səsi pcm_8000 olmalıdır')
+            self.ready = True
+        elif kind == 'ping':
+            self.ws.send({'type': 'pong', 'event_id': m['ping_event']['event_id']})
+        elif kind == 'interruption':
+            self.cut = m['interruption_event']['event_id']
+            self.out.clear()
+        elif kind == 'audio' and m['audio_event'].get('event_id', 0) >= self.cut:
+            if not self.answered:
+                self.answered = True
+                log('zəng %d: ilk səs %.1f s' % (self.addr[1], time.monotonic() - self.start_at))
+            self.out += self.down.feed(base64.b64decode(m['audio_event'].get('audio_base_64') or ''))
+            self.turn_over = bool(self.after)           # alətdən sonrakı cümlə: bitəndə əməl icra olunur
+        elif kind == 'user_transcript':
+            self.history.append('Zəng edən: ' + m['user_transcription_event']['user_transcript'])
+        elif kind == 'agent_response':
+            self.history.append('Sən: ' + m['agent_response_event']['agent_response'])
+        elif kind == 'client_tool_call':
+            c = m['client_tool_call']
+            r = self.tool(c.get('tool_name'), c.get('parameters') or {})
+            log('zəng %d: %s → %s' % (self.addr[1], c.get('tool_name'), 'xəta' if 'error' in r else 'ok'))
+            self.ws.send({'type': 'client_tool_result', 'tool_call_id': c['tool_call_id'],
+                          'result': r.get('error') or r['result'], 'is_error': 'error' in r})
+        elif kind == 'agent_tool_response':
+            c = m['agent_tool_response']
+            if c.get('tool_name') == 'end_call' and not c.get('is_error'):
+                self.after, self.turn_over = ('end', '', time.monotonic() + 10), True
+
+
 def main():
-    if not KEY:
-        sys.exit('GEMINI_API_KEY təyin olunmayıb (/opt/smartsip/.env).')
+    if not (AGENT or KEY):
+        sys.exit('ELEVENLABS_AGENT_ID və ya GEMINI_API_KEY təyin olunmayıb (/opt/smartsip/.env).')
+    kind = ElevenCall if AGENT else Call
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(('127.0.0.1', PORT))
-    log('SmartSIP AI körpüsü: 127.0.0.1:%d, model %s, səs %s, eyni anda %d zəng' % (PORT, MODEL, VOICE, MAX_CALLS))
-    threading.Thread(target=recorder, daemon=True).start()
+    log('SmartSIP AI körpüsü: 127.0.0.1:%d, %s, eyni anda %d zəng' % (
+        PORT, 'ElevenLabs agenti' if AGENT else 'model %s, səs %s' % (MODEL, VOICE), MAX_CALLS))
+    if not AGENT:
+        threading.Thread(target=recorder, daemon=True).start()
     calls = {}
     while True:
         try:
@@ -743,7 +850,7 @@ def main():
                 call.last = 0
             calls = {a: c for a, c in calls.items() if c.is_alive() and c.last}
             busy = sum(1 for c in calls.values() if not c.refuse)
-            call = calls[addr] = Call(sock, addr, pt, ssrc, refuse=busy >= MAX_CALLS)
+            call = calls[addr] = kind(sock, addr, pt, ssrc, refuse=busy >= MAX_CALLS)
             call.start()
         call.last, call.ssrc = now, ssrc
         call.mic.append(audio)

@@ -1,5 +1,5 @@
 [Unit]
-Description=SmartSIP AI - voice assistant bridge between Asterisk and Gemini Live
+Description=SmartSIP AI - voice assistant bridge between Asterisk and Gemini Live or ElevenLabs
 After=network-online.target asterisk.service
 Wants=network-online.target
 

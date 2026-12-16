@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.6.6'
+VERSION = '0.6.7'
 
 
 def env(name, default=None):
@@ -34,7 +34,7 @@ MON = env('MONITOR', '/var/spool/asterisk/monitor')
 LOG = env('LOG', '/var/log/asterisk/messages')
 ASTERISK = env('ASTERISK_BIN', '/usr/sbin/asterisk')
 # AI köməkçi (aibridge.py): açar və nömrə verilibsə, dialplan-a əlavə olunur.
-AI_EXT = (env('AI_EXTENSION') or '').strip() if os.environ.get('GEMINI_API_KEY', '').strip() else ''
+AI_EXT = (env('AI_EXTENSION') or '').strip() if (os.environ.get('ELEVENLABS_AGENT_ID') or os.environ.get('GEMINI_API_KEY') or '').strip() else ''
 AI_PORT = int(env('AI_PORT') or 9092)
 AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
 # Salamlama yazısı (uzantısız yol): səslənəndə daxili nömrə yığmaq olar, yığılmasa AI cavab verir.

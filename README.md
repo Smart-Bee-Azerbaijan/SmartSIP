@@ -17,7 +17,7 @@ A sidebar admin panel with these pages:
 - **Live calls** — who is talking to whom, and for how long.
 - **Call history** — search and filter the CDR by number, name, direction, result and date.
 - **Recordings** — play or download call recordings in the browser.
-- **AI voice assistant** (optional) — call an extension (900 by default) and talk to Google Gemini Live; it can be interrupted mid-sentence. See [AI assistant](#ai-assistant).
+- **AI voice assistant** (optional) — call an extension (900 by default) and talk to Google Gemini Live or an ElevenLabs agent; it can be interrupted mid-sentence. See [AI assistant](#ai-assistant).
 - **Diagnostics** — one-click health check: Asterisk service, trunk registration, network path to the provider's SIP server, gateway, internet, DNS, time sync, power, temperature, disk and memory — each with a plain-language hint when something is wrong.
 - **System** — device model, OS, Asterisk version, IP addresses, load, memory and disk.
 - **Asterisk log** — the latest lines of the Asterisk message log, filterable by text and level.
@@ -81,7 +81,7 @@ Settings live in `/opt/smartsip/.env`; see [.env.example](.env.example). Restart
 
 ## AI assistant
 
-`aibridge.py` (service `smartsip-ai`) connects a call to the [Gemini Live API](https://ai.google.dev/gemini-api/docs/live). Asterisk sends the audio to it over local RTP with the stock `UnicastRTP` channel, so no extra Asterisk module is needed. It listens on `127.0.0.1` only and makes one outgoing TLS connection per call; no router ports have to be opened.
+`aibridge.py` (service `smartsip-ai`) connects a call to the [Gemini Live API](https://ai.google.dev/gemini-api/docs/live) or to an [ElevenLabs agent](https://elevenlabs.io/docs/eleven-agents). Asterisk sends the audio to it over local RTP with the stock `UnicastRTP` channel, so no extra Asterisk module is needed. It listens on `127.0.0.1` only and makes one outgoing TLS connection per call; no router ports have to be opened.
 
 On the **AI assistant** page you write *skills*: plain-text facts and rules (services, prices, opening hours, FAQ) that are added to the assistant's instructions from the next call on. During a call the assistant can also **transfer** the caller to an extension (if nobody answers within 25 seconds, the caller comes back to it), **take a message**, which then appears on the same page, and **hang up** after saying goodbye. Dialling a number that matches no extension and no rule also reaches the assistant, which says that the number is not assigned and offers help. Anything in a skill can be told to any caller, so keep secrets out.
 
@@ -100,7 +100,9 @@ Set these in `/opt/smartsip/.env`, then run `sudo ./install.sh` again (extension
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GEMINI_API_KEY` | — | Gemini API key; empty = assistant off |
+| `GEMINI_API_KEY` | — | Gemini API key; assistant is off if this and `ELEVENLABS_AGENT_ID` are both empty |
+| `ELEVENLABS_AGENT_ID` | — | ElevenLabs agent that answers instead of Gemini, see below |
+| `SMARTSIP_AI_FIRST_MESSAGE` | greet and offer help | ElevenLabs only: first sentence, spoken as written |
 | `SMARTSIP_AI_EXTENSION` | — (`900` in `.env.example`) | Extension to call, 900–999 |
 | `SMARTSIP_AI_MODEL` | `gemini-4-live` | Live model |
 | `SMARTSIP_AI_VOICE` | `Kore` | Prebuilt voice |
@@ -110,7 +112,16 @@ Set these in `/opt/smartsip/.env`, then run `sudo ./install.sh` again (extension
 | `SMARTSIP_AI_MAX_CALLS` | `3` | Simultaneous calls; further callers hear a busy tone |
 | `SMARTSIP_AI_MAX_SECONDS` | `600` | Longest call |
 
-The caller's voice is sent to Google, and the call is recorded like any other. Token usage per call is written to `journalctl -u smartsip-ai`.
+**ElevenLabs instead of Gemini.** Create an agent in ElevenLabs, choose its voice and model there, and put its ID in `ELEVENLABS_AGENT_ID`. The agent needs:
+
+- TTS output format `pcm_24000` and user input audio format `pcm_8000`;
+- overrides enabled for *System prompt* and *First message* (SmartSIP sends both on every call);
+- the `end_call` system tool and two client tools that wait for a response: `take_message` (`message` required, `name`, `phone`) and `transfer_call` (`extension` required);
+- authentication off. The ID alone is then enough to start a paid conversation, so keep it private and set a daily call limit on the agent.
+
+Recorded answers are not played in this mode: the agent says them itself. `SMARTSIP_AI_MODEL`, `SMARTSIP_AI_VOICE` and `SMARTSIP_AI_GREETING` are ignored.
+
+The caller's voice is sent to Google or ElevenLabs, and the call is recorded like any other. Token usage per call is written to `journalctl -u smartsip-ai`.
 
 ## Security
 

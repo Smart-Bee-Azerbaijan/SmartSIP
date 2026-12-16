@@ -31,8 +31,8 @@ install -o root -g root -m 644 "$SRC/deploy/smartsip-ai.service" /etc/systemd/sy
 systemctl daemon-reload
 systemctl enable smartsip.service >/dev/null 2>&1
 systemctl restart smartsip.service
-# The AI assistant runs only when a Gemini API key is configured.
-if grep -q '^GEMINI_API_KEY=.' "$DEST/.env"; then
+# The AI assistant runs only when a Gemini API key or an ElevenLabs agent is configured.
+if grep -qE '^(GEMINI_API_KEY|ELEVENLABS_AGENT_ID)=.' "$DEST/.env"; then
   systemctl enable smartsip-ai.service >/dev/null 2>&1
   systemctl restart smartsip-ai.service
 else
