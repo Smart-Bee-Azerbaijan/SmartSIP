@@ -512,7 +512,7 @@ def write_atomic(path, text):
 
 
 def reload_asterisk(trunks=False, pjsip=True):
-    # res_pjsip yenilənəndə xarici xətlərin TCP bağlantısı qırılır və onlar dəqiqələrlə qayıtmaya bilər: lazımsız yerə etmə.
+    # res_pjsip-in yenilənməsi xarici xətləri yenidən qeydiyyata salır: yalnız zəng qaydası dəyişibsə, onlara toxunma.
     if pjsip or trunks:
         cli('module reload res_pjsip.so')
     if trunks:
