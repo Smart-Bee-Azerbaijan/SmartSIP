@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import push
 
-VERSION = '0.8.0'
+VERSION = '0.8.1'
 
 
 def env(name, default=None):
@@ -511,8 +511,10 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def reload_asterisk(trunks=False):
-    cli('module reload res_pjsip.so')
+def reload_asterisk(trunks=False, pjsip=True):
+    # res_pjsip yenilənəndə xarici xətlərin TCP bağlantısı qırılır və onlar dəqiqələrlə qayıtmaya bilər: lazımsız yerə etmə.
+    if pjsip or trunks:
+        cli('module reload res_pjsip.so')
     if trunks:
         cli('module reload res_pjsip_endpoint_identifier_ip.so')
         cli('module reload res_pjsip_outbound_registration.so')
@@ -978,13 +980,14 @@ def apply_change(action, target, mutate, verify, detail='', trunks=False):
                 expect = lambda: cli('dialplan show ' + cin).count(MARK_IN) == n_in and cli('dialplan show ' + cout).count(MARK_OUT) == n_out
             old = {p: read_raw(p) for p in files}
             backup_generated(action + '-' + re.sub(r'[^\w+.-]', '_', target))
+            pjsip = any(files.get(p) != old.get(p) for p in (GEN_PJSIP, GEN_TRUNKS))
             for p, text in files.items():
                 write_atomic(p, text)
-            reload_asterisk(trunks)
+            reload_asterisk(trunks, pjsip)
             if not wait_for(lambda: verify() and expect()):
                 for p, text in old.items():
                     write_atomic(p, text or '')
-                reload_asterisk(trunks)
+                reload_asterisk(trunks, pjsip)
                 raise UserError('Asterisk dəyişikliyi qəbul etmədi; əvvəlki vəziyyət bərpa olundu.')
             c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), action, target, detail))
             c.execute('COMMIT')
