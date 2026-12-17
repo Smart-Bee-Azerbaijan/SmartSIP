@@ -15,7 +15,9 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = '0.7.0'
+import push
+
+VERSION = '0.8.0'
 
 
 def env(name, default=None):
@@ -377,6 +379,8 @@ GEN_DIR = os.path.join(AST_ETC, 'smartsip')
 GEN_PJSIP = os.path.join(GEN_DIR, 'pjsip_extensions.conf')
 GEN_DIAL = os.path.join(GEN_DIR, 'extensions.conf')
 DIAL_CONTEXT = 'smartsip-extensions'
+RING_CONTEXT, PUSH_CONTEXT = 'smartsip-ring', 'smartsip-push'
+PUSH_AGI = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'push.py')
 EXT_RE = re.compile(r'[1-8]\d{2,4}')
 NAME_BAD = re.compile(r'["<>;\[\]\\\r\n]')
 PASS_RE = re.compile(r'[A-Za-z0-9._~!@#%^*+=\-]{8,64}')
@@ -439,10 +443,32 @@ def ext_names():
     return cached('ext_names', 3, read)
 
 
+def ring(exts, timeout):
+    """Nömrələrin bütün cihazlarını birlikdə çaldıran dialplan sətirləri (bax: ring_contexts)."""
+    return ([' same => n,Set(SSDIAL=)'] + [' same => n,Gosub(%s,%s,1)' % (RING_CONTEXT, e) for e in exts]
+            + [' same => n,Dial(${SSDIAL},%d)' % timeout])
+
+
+def ring_contexts():
+    """Dial(PJSIP/NÖMRƏ) yalnız bir cihazı çaldırır; burada nömrənin qoşulu cihazlarının hamısı SSDIAL-a yığılır.
+    iPhone üçün ayrıca qol: push.py telefonu oyadır, qoşulan kimi o da çalır. Zəng edən bu vaxt adi siqnal eşidir."""
+    return ['[%s]' % RING_CONTEXT,
+            'exten => _X.,1,Set(SSC=${PJSIP_DIAL_CONTACTS(${EXTEN})})',
+            ' same => n,GotoIf($[${LEN(${SSC})} > 0]?push)', ' same => n,Set(SSC=PJSIP/${EXTEN})',
+            ' same => n(push),GotoIf($[${DB_EXISTS(%s/${EXTEN})} = 0]?add)' % PUSH_CONTEXT,
+            ' same => n,Set(SSC=${SSC}&Local/${EXTEN}@%s/n)' % PUSH_CONTEXT,
+            ' same => n(add),GotoIf($[${LEN(${SSDIAL})} = 0]?first)', ' same => n,Set(SSDIAL=${SSDIAL}&${SSC})', ' same => n,Return()',
+            ' same => n(first),Set(SSDIAL=${SSC})', ' same => n,Return()', '',
+            '[%s]' % PUSH_CONTEXT,
+            'exten => _X.,1,Set(CDR_PROP(disable)=1)', ' same => n,Ringing()',
+            ' same => n,AGI(%s,${EXTEN})' % PUSH_AGI, ' same => n,GotoIf($[${LEN(${SSNEW})} = 0]?end)',
+            ' same => n,Dial(${SSNEW},60)', ' same => n(end),Hangup()', '']
+
+
 def render(rows):
     """Bazadakı nömrələrdən (pjsip mətni, dialplan mətni) yaradır."""
     head = ['; SmartSIP tərəfindən yaradılıb. Əl ilə dəyişməyin: növbəti dəyişiklikdə üstündən yazılacaq.', '']
-    p, d = list(head), head + ['[%s]' % DIAL_CONTEXT]
+    p, d = list(head), head + ring_contexts() + ['[%s]' % DIAL_CONTEXT]
     for r in sorted(rows, key=lambda r: int(r['ext'])):
         e, name = r['ext'], r['name']
         p += ['[%s]' % e, 'type=endpoint']
@@ -454,8 +480,8 @@ def render(rows):
         p += ['username=' + r['auth_user'], 'password=' + r['password'], '', '[%s]' % r['aor_name'], 'type=aor']
         p += ['%s=%s' % (k, v) for k, v in json.loads(r['aor_opts'])] + ['']
         d += ['exten => %s,1,NoOp(SmartSIP: ${CALLERID(num)} -> ${EXTEN})' % e,
-              ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
-              ' same => n,Dial(PJSIP/${EXTEN},25)', ' same => n,Hangup()']
+              ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)']
+        d += ring(['${EXTEN}'], 25) + [' same => n,Hangup()']
     if AI_EXT:
         # L(): körpü dayansa belə xətt limitdən bir az sonra Asterisk tərəfindən bağlanır.
         d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT, ' same => n,Answer()']
@@ -466,8 +492,9 @@ def render(rows):
         # AI zəngi köçürmək istəyəndə SSNEXT-i yazır; əməkdaş cavab verməsə, zəng edən AI-a qayıdır (SSFAIL).
         d += [' same => n(ai),MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
               ' same => n(ask),Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,gL(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
-              ' same => n,GotoIf($["${SSNEXT}" = ""]?end)', ' same => n,Set(SSTO=${SSNEXT})', ' same => n,Set(SSNEXT=)',
-              ' same => n,Dial(PJSIP/${SSTO},25)', ' same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?end)',
+              ' same => n,GotoIf($["${SSNEXT}" = ""]?end)', ' same => n,Set(SSTO=${SSNEXT})', ' same => n,Set(SSNEXT=)']
+        d += ring(['${SSTO}'], 25)
+        d += [' same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?end)',
               ' same => n,Set(SSFAIL=${SSTO})', ' same => n,Goto(ask)', ' same => n(end),Hangup()']
         # Heç bir qaydaya uyğun gəlməyən nömrə: AI salamlayır və nömrənin təyin edilmədiyini deyir.
         for pat in ('_X', '_X.'):
@@ -915,9 +942,8 @@ def render_routing(c):
         for num in json.loads(r['numbers']):
             n_in += 1
             i += ['exten => %s,1,NoOp(%s ${CALLERID(num)} -> %s)' % (num, MARK_IN, '+'.join(dest)),
-                  ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % dest[0],
-                  ' same => n,Dial(%s,%d)' % ('&'.join('PJSIP/' + e for e in dest), r['timeout']),
-                  ' same => n,Hangup()', '']
+                  ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % dest[0]]
+            i += ring(dest, r['timeout']) + [' same => n,Hangup()', '']
     o, n_out = [GEN_HEAD], 0
     for r in c.execute('SELECT * FROM outbound_rules ORDER BY position, id').fetchall():
         n_out += 1
@@ -972,7 +998,7 @@ def apply_change(action, target, mutate, verify, detail='', trunks=False):
 
 
 def sync_ai():
-    """AI nömrəsi .env-də dəyişibsə, yaradılan dialplan-ı yeniləyir (panel işə düşəndə)."""
+    """AI nömrəsi .env-də və ya SmartSIP versiyası dəyişibsə, yaradılan dialplan-ı yeniləyir (panel işə düşəndə)."""
     if AI_EXT and not re.fullmatch(r'9\d{2}', AI_EXT):
         print('SMARTSIP_AI_EXTENSION 900–999 arasında olmalıdır; AI nömrəsi dəyişdirilmədi.', flush=True)
         return
@@ -989,9 +1015,45 @@ def sync_ai():
         there = lambda: 'SmartSIP AI:' in cli('dialplan show ' + DIAL_CONTEXT)
         apply_change('ai', AI_EXT or '-', lambda c: None, lambda: there() == bool(AI_EXT),
                      'AI köməkçi: ' + (AI_EXT or 'söndürülüb'))
-        print('AI nömrəsi dialplan-da yeniləndi: ' + (AI_EXT or 'söndürülüb'), flush=True)
+        print('Dialplan yeniləndi; AI nömrəsi: ' + (AI_EXT or 'söndürülüb'), flush=True)
     except Exception as e:
-        print('AI nömrəsi yenilənmədi: %s' % e, flush=True)
+        print('Dialplan yenilənmədi: %s' % e, flush=True)
+
+
+TOKEN_RE = re.compile(r'^/registrar/contact/(\d{3,5});@.*?[;"]pn-prid=([0-9A-Fa-f]{64,200})\b', re.M)
+
+
+def push_sync():
+    """Qoşulan iPhone-ların push token-lərini bazaya yazır və hansı nömrənin oyadılmalı olduğunu Asterisk-ə (AstDB) bildirir.
+    Qeydiyyat SIP parolu ilə təsdiqləndiyinə görə token üçün ayrıca giriş nöqtəsi lazım deyil."""
+    seen = {t.lower(): e for e, t in TOKEN_RE.findall(cli('database show registrar/contact'))}
+    with closing(db()) as c:
+        known = {r['token']: r['ext'] for r in c.execute('SELECT token, ext FROM push_tokens')}
+        for t, e in seen.items():
+            if known.get(t) != e:
+                c.execute('INSERT INTO push_tokens(token, ext, updated) VALUES(?,?,?) '
+                          'ON CONFLICT(token) DO UPDATE SET ext=excluded.ext, updated=excluded.updated', (t, e, now_s()))
+        want = {r[0] for r in c.execute('SELECT DISTINCT ext FROM push_tokens')} if push.configured() else set()
+    have = set(re.findall(r'^/%s/(\d+)\s' % PUSH_CONTEXT, cli('database show ' + PUSH_CONTEXT), re.M))
+    for e in want - have:
+        cli('database put %s %s 1' % (PUSH_CONTEXT, e))
+    for e in have - want:
+        cli('database del %s %s' % (PUSH_CONTEXT, e))
+
+
+def push_loop():
+    failed = ''
+    while True:
+        try:
+            push_sync()
+            failed = ''
+            if not push.configured():
+                return                                  # .env dəyişəndə servis onsuz da yenidən başladılır
+        except Exception as e:
+            if str(e) != failed:
+                failed = str(e)
+                print('Push token-ləri yenilənmədi: ' + failed, flush=True)
+        time.sleep(4)
 
 
 def ai_get():
@@ -1488,7 +1550,7 @@ def adopt_routing(dry_run):
                          % (shown_in.count(MARK_IN), texts[3], shown_out.count(MARK_OUT), texts[4]))
         for r in routes:
             for num in r['numbers']:
-                if 'Dial(PJSIP/%s,' % r['dest'][0] not in cli('dialplan show %s@%s' % (num, in_ctx)):
+                if 'Gosub(%s,%s,1)' % (RING_CONTEXT, r['dest'][0]) not in cli('dialplan show %s@%s' % (num, in_ctx)):
                     diffs.append('%s nömrəsi %s-ə yönlənmir' % (num, r['dest'][0]))
         if diffs:
             c.execute('ROLLBACK')
@@ -2089,4 +2151,5 @@ if __name__ == '__main__':
         if os.path.exists(DB):
             migrate()
             threading.Thread(target=sync_ai, daemon=True).start()
+            threading.Thread(target=push_loop, daemon=True).start()
         ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()

@@ -123,6 +123,20 @@ Recorded answers are not played in this mode: the agent says them itself. `SMART
 
 The caller's voice is sent to Google or ElevenLabs, and the call is recorded like any other. Token usage per call is written to `journalctl -u smartsip-ai`.
 
+## iPhone calls (VoIP push)
+
+iOS does not let an app keep a connection open in the background, so a closed softphone is not registered and cannot ring. SmartSIP wakes it with an Apple VoIP push:
+
+1. The app registers with its push token in the Contact URI: `sip:…;transport=ws;pn-provider=apns;pn-prid=<token>` (the RFC 8599 parameters). SmartSIP remembers which extension the token belongs to; SIP authentication is the only login needed.
+2. When that extension is called, `push.py` (run by Asterisk as an AGI script) sends the push while the caller hears ringing and the extension's other devices already ring.
+3. The app wakes, registers again, and the call is sent to that new contact. If it does not register within 20 seconds, this branch gives up.
+
+The push payload is `{"uuid", "number", "name"}`: a call ID for CallKit and the caller. It passes through Apple. Tokens that Apple reports as unregistered are deleted.
+
+Create an APNs key at developer.apple.com (*Keys*, *Apple Push Notifications service*), copy the `.p8` file to the server, and set `SMARTSIP_APNS_KEY`, `SMARTSIP_APNS_KEY_ID`, `SMARTSIP_APNS_TEAM_ID` and `SMARTSIP_APNS_TOPIC` in `/opt/smartsip/.env`. The server needs `curl` with HTTP/2 and `openssl`, and outgoing access to `api.push.apple.com:443`. Results are written to the Asterisk log as `SmartSIP push: …`.
+
+An extension that is registered on several devices rings on all of them, with or without push.
+
 ## Security
 
 SIP passwords are stored in SmartSIP's database (mode 600, owner `asterisk`) because Asterisk needs them in plain text in its configuration; anyone who can sign in to the panel can read them. Requests that change anything must come from the panel itself (custom header and same-origin check).

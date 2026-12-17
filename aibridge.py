@@ -138,6 +138,7 @@ def offline(exts):
     """Hazırda qeydiyyatda olmayan telefonlar. Asterisk cavab verməsə, heç biri kənarlaşdırılmır."""
     out = asterisk('pjsip show contacts')
     on = set(re.findall(r'^\s*Contact:\s+(\d+)/\S+\s+\S+\s+(?!Unavail)\w', out, re.M))
+    on |= set(re.findall(r'^/smartsip-push/(\d+)\s', asterisk('database show smartsip-push'), re.M)) if on else set()   # iPhone push ilə oyadılır
     return set(exts) - on if on else set()
 
 
