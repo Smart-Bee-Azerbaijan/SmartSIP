@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import push
 
-VERSION = '0.8.2'
+VERSION = '0.8.3'
 
 
 def env(name, default=None):
