@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import push
 
-VERSION = '0.8.1'
+VERSION = '0.8.2'
 
 
 def env(name, default=None):
@@ -41,6 +41,7 @@ AI_PORT = int(env('AI_PORT') or 9092)
 AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
 # Salamlama yazısı (uzantısız yol): səslənəndə daxili nömrə yığmaq olar, yığılmasa AI cavab verir.
 AI_WELCOME = (env('AI_WELCOME') or '').strip()
+AI_RING = max(0, min(int(env('AI_RING') or 2), 10))     # cavabdan əvvəl zəng tonu, saniyə
 
 _lock = threading.Lock()
 _cache = {}
@@ -484,7 +485,9 @@ def render(rows):
         d += ring(['${EXTEN}'], 25) + [' same => n,Hangup()']
     if AI_EXT:
         # L(): körpü dayansa belə xətt limitdən bir az sonra Asterisk tərəfindən bağlanır.
-        d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT, ' same => n,Answer()']
+        # Əvvəl zəng tonu: səs birdən açılmasın, zəng edən xəttin getdiyini eşitsin.
+        tone = [' same => n,Ringing()', ' same => n,Wait(%d)' % AI_RING] if AI_RING else []
+        d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT] + tone + [' same => n,Answer()']
         if AI_WELCOME:
             d += [' same => n,Read(SSEXT,%s,3,,1,4)' % AI_WELCOME,
                   ' same => n,GotoIf($["${SSEXT}" = "" | "${SSEXT}" = "%s"]?ai)' % AI_EXT,
@@ -498,7 +501,7 @@ def render(rows):
               ' same => n,Set(SSFAIL=${SSTO})', ' same => n,Goto(ask)', ' same => n(end),Hangup()']
         # Heç bir qaydaya uyğun gəlməyən nömrə: AI salamlayır və nömrənin təyin edilmədiyini deyir.
         for pat in ('_X', '_X.'):
-            d += ['exten => %s,1,NoOp(SmartSIP unknown: ${CALLERID(num)} -> ${EXTEN})' % pat, ' same => n,Answer()',
+            d += ['exten => %s,1,NoOp(SmartSIP unknown: ${CALLERID(num)} -> ${EXTEN})' % pat] + tone + [' same => n,Answer()',
                   ' same => n,Set(SSUNKNOWN=${FILTER(0-9,${EXTEN})})', ' same => n,Goto(%s,%s,ai)' % (DIAL_CONTEXT, AI_EXT)]
     return '\n'.join(p) + '\n', '\n'.join(d) + '\n'
 

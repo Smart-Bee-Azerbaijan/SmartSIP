@@ -110,6 +110,7 @@ Set these in `/opt/smartsip/.env`, then run `sudo ./install.sh` again (extension
 | `SMARTSIP_AI_GREETING` | greet and offer help | Instruction sent when the call connects |
 | `SMARTSIP_AI_WELCOME` | — | Welcome recording (absolute path without extension, 8 kHz mono WAV). While it plays and for 4 seconds after, the caller can dial a 3-digit extension; otherwise the assistant answers |
 | `SMARTSIP_AI_MAX_CALLS` | `3` | Simultaneous calls; further callers hear a busy tone |
+| `SMARTSIP_AI_RING` | `2` | Seconds of ringing the caller hears before the assistant answers; `0` answers at once |
 | `SMARTSIP_AI_MAX_SECONDS` | `600` | Longest call |
 
 **ElevenLabs instead of Gemini.** Create an agent in ElevenLabs, choose its voice and model there, and put its ID in `ELEVENLABS_AGENT_ID`. The agent needs:
