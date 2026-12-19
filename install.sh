@@ -15,6 +15,7 @@ install -o root -g root -m 644 "$SRC/smartsip.py" "$DEST/smartsip.py"
 install -o root -g root -m 644 "$SRC/aibridge.py" "$DEST/aibridge.py"
 # Asterisk runs push.py itself (AGI), so it must be executable.
 install -o root -g root -m 755 "$SRC/push.py" "$DEST/push.py"
+install -o root -g root -m 644 "$SRC/sms.py" "$DEST/sms.py"
 mkdir -p "$DEST/migrations"
 install -o root -g root -m 644 "$SRC"/migrations/*.sql "$DEST/migrations/"
 # State owned by SmartSIP: its database + backups, and the config files it generates for Asterisk.

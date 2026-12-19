@@ -147,6 +147,16 @@ Create an APNs key at developer.apple.com (*Keys*, *Apple Push Notifications ser
 
 An extension that is registered on several devices rings on all of them, with or without push.
 
+## SMS notices
+
+`sms.py` sends a short text message through an msm.az-compatible HTTP gateway, for notices such as "your office number had a call" or "you have a message". Nothing is sent automatically: it is a building block. Set `SMARTSIP_SMS_URL`, `SMARTSIP_SMS_USER`, `SMARTSIP_SMS_KEY` and `SMARTSIP_SMS_FROM` in `/opt/smartsip/.env`, then:
+
+```sh
+sudo python3 /opt/smartsip/sms.py 0501234567 "Ofis nömrənizə zəng gəlib"
+```
+
+From Python: `import sms; ok, info = sms.send(number, text)`. Local numbers are converted to international form (`SMARTSIP_SMS_COUNTRY`, default `994`). Texts are limited to 480 characters; the key is never logged.
+
 ## Security
 
 SIP passwords are stored in SmartSIP's database (mode 600, owner `asterisk`) because Asterisk needs them in plain text in its configuration; anyone who can sign in to the panel can read them. Requests that change anything must come from the panel itself (custom header and same-origin check).
