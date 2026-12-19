@@ -29,6 +29,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from operator import mul
 
+import sms
+
 
 def env(name, default=''):
     return os.environ.get('SMARTSIP_AI_' + name) or default
@@ -42,6 +44,12 @@ TTS = env('TTS_MODEL', 'gemini-3.8-flash-tts')      # hazır cavabları bir dəf
 PORT = int(env('PORT', '9092'))
 MAX_CALLS = int(env('MAX_CALLS', '3'))
 MAX_SECONDS = int(env('MAX_SECONDS', '600'))
+SMS_CALL = int(env('SMS_PER_CALL', '2'))          # zəng edənin istəyi ilə SMS: bir zəngdə, bir nömrəyə gündə, cəmi gündə
+SMS_NUMBER = int(env('SMS_PER_NUMBER', '3'))
+SMS_DAY = int(env('SMS_PER_DAY', '50'))
+SMS_MAX = 300
+MOBILE = re.compile(r'^994(10|50|51|55|60|70|77|99)\d{7}$')     # yalnız yerli mobil nömrə: xaricə və şəhər nömrəsinə SMS getmir
+LINK = re.compile(r'(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:/\S*)?', re.I)
 PROMPT = env('PROMPT', 'Sən ofisin telefon köməkçisisən. Azərbaycan dilində, nəzakətli və qısa danış: bir cavabda bir-iki '
                        'cümlə. Bilmədiyin şeyi uydurma, bilmədiyini de. Siyahı və simvol işlətmə, çünki cavabın səslə oxunur.')
 GREETING = env('GREETING', 'Zəng qoşuldu. Salam ver və necə kömək edə biləcəyini soruş.')
@@ -74,6 +82,8 @@ RULES = """Zəng qaydaları:
 - Geri zəng nömrəsi yalnız zəng edənin dediyi və ya aşağıda «Zəng edən» sətrində yazılan nömrədir. Bacarıqlardakı nömrələr şirkətindir: onları zəng edənin nömrəsi kimi oxuma.
 - Söhbət bitəndə və zəng edən sağollaşanda end_call çağır."""
 
+SMS_RULE = """- Zəng edən linkin və ya məlumatın SMS ilə göndərilməsini istəsə: mobil nömrəsini öyrən («bu nömrəyə» desə, «Zəng edən» sətrindəki nömrədir), nömrəni oxuyub təsdiqlət, sonra send_sms çağır. Özün təklif edə bilərsən, amma razılıq almadan göndərmə. Mətn qısa və aydın olsun (ən çox 300 işarə), zəng edənin dilində, yalnız bacarıqlarda yazılan məlumat və linklərlə; linki tam yaz (https://…), bacarıqlarda olmayan link göndərilmir. Alət uğurlu cavab verməyincə «göndərdim» demə; alınmasa, məlumatı səslə de. Bir zəngdə ən çox %d SMS.""" % SMS_CALL
+
 
 LANGS = ('az', 'ru', 'en')
 # Bacarıqda əməkdaş sətri: «101: Ad Soyad, şirkət». Operator həmin nömrəni bu adla tanıyır; «101: -» adı gizlədir.
@@ -85,6 +95,8 @@ STANDARD = {
     'mesaj': {'az': 'Qeyd etdim, əməkdaşımıza çatdıracağam.', 'ru': 'Всё записано, передам коллегам.',
               'en': "Got it, I'll pass it on to our team."},
     'kocurme': {'az': 'Birləşdirirəm, xətdə qalın.', 'ru': 'Соединяю, оставайтесь на линии.', 'en': 'Connecting you now, please hold.'},
+    'sms': {'az': 'SMS göndərdim, bir azdan telefonunuza çatacaq.', 'ru': 'SMS отправлено, скоро придёт на ваш телефон.',
+            'en': "I've sent the text message, it will arrive shortly."},
     'sagol': {'az': 'Zəng etdiyiniz üçün təşəkkür edirəm. Sağ olun!', 'ru': 'Спасибо за звонок. До свидания!',
               'en': 'Thank you for calling. Goodbye!'},
 }
@@ -178,7 +190,7 @@ def who(caller, staff):
 def instruction(exts, texts, answers, caller='', off=()):
     """Hər zəngdə yenidən yığılır: paneldəki dəyişiklik növbəti zəngdə işləyir."""
     n = datetime.now(TZ)        # model tarixi özü bilmir
-    out = [PROMPT, RULES, 'Zəngin başladığı vaxt: %s, %s.' % (n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])]
+    out = [PROMPT, RULES + ('\n' + SMS_RULE if sms.ready() else ''), 'Zəngin başladığı vaxt: %s, %s.' % (n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])]
     if caller:
         out.append(caller)
     named = ['%s — %s%s' % (e, x, ' (telefonu hazırda qoşulu deyil: köçürmə, mesaj təklif et)' if e in off else '') for e, x in exts.items() if x]
@@ -207,6 +219,9 @@ def tools(exts, answers):
     out = [fn('take_message', 'Zəng edənin mesajını ofis üçün yadda saxlayır. Təsdiq cümləsini səs yazısı deyir, özün demə.', {
                'name': 'Zəng edənin adı', 'phone': 'Geri zəng üçün nömrə', 'message': 'Mesajın qısa məzmunu. Söhbət hansı dildə olsa da, azərbaycanca yazılır'}, ['message']),
            fn('end_call', 'Zəngi bitirir. Sağollaşma cümləsini səs yazısı deyir, özün demə.', {}, [])]
+    if sms.ready():
+        out.append(fn('send_sms', 'Zəng edənin istədiyi linki və ya qısa məlumatı onun mobil nömrəsinə SMS ilə göndərir. Təsdiq cümləsini səs yazısı deyir, özün demə.', {
+            'phone': 'SMS göndəriləcək mobil nömrə; zəng edənin öz nömrəsidirsə, boş saxla', 'text': 'SMS-in mətni, ən çox %d işarə' % SMS_MAX}, ['text']))
     if exts:
         out.append(fn('transfer_call', 'Zəngi əməkdaşın daxili nömrəsinə köçürür. «Birləşdirirəm» cümləsini səs yazısı deyir, özün demə.', {'extension': 'Daxili nömrə, siyahıdan'}, ['extension']))
     ready = [k for k, a in answers.items() if a['when']]
@@ -507,6 +522,7 @@ class Call(threading.Thread):
         self.ready = self.greeted = self.moving = self.answered = False
         self.tokens = collections.Counter()
         self.chan = self.peer = self.caller = self.failed = self.unknown = ''
+        self.sent, self.know = 0, ''                     # bu zəngdə göndərilən SMS-lər; təlimatın mətni (yalnız oradakı linklər göndərilir)
         self.after = None                               # (əməl, nömrə, son vaxt): səs bitəndən sonra icra olunur
         self.turn_over = self.quiet = False
         self.exts, self.staff = {}, {}                  # köçürmək olan nömrələr; zəng edən də daxil, hamısı
@@ -575,6 +591,8 @@ class Call(threading.Thread):
                 log('zəng %d: mesaj yazılmadı: %s' % (self.addr[1], e))
                 return {'error': 'Mesaj yadda saxlanmadı. Üzr istə və sonra zəng etməsini xahiş et.'}
             return self.play('mesaj', a.get('lang'), 'Mesaj yadda saxlanıldı.')
+        if name == 'send_sms':
+            return self.sms(text('phone', 40), text('text', 1000), a.get('lang'))
         if name == 'play_answer' and a.get('id') in self.answers:
             return self.play(a['id'], a.get('lang'), '')
         if name == 'transfer_call':
@@ -596,6 +614,44 @@ class Call(threading.Thread):
                 return {'result': 'Zəng bitir.', 'silent': True}
             return self.play('sagol', a.get('lang'), 'Zəng bitir.')
         return {'error': 'Belə alət yoxdur.'}
+
+    def sms(self, phone, body, lang):
+        """Zəng edənin istədiyi SMS. Nömrə yerli mobil olmalı, link bacarıqlarda yazılmalı, say həddi keçilməməlidir."""
+        to = sms.msisdn(phone or self.caller)
+        if not sms.ready():
+            return {'error': 'SMS göndərmək hazırda mümkün deyil. Məlumatı səslə de.'}
+        if not MOBILE.match(to):
+            return {'error': 'SMS göndərilmədi: mobil nömrə lazımdır. Nömrəni kodu ilə, tam deməsini xahiş et və təkrar edib təsdiqlət.'}
+        if not body or len(body) > SMS_MAX:
+            return {'error': 'SMS göndərilmədi: mətn boşdur və ya %d işarədən uzundur. Qısaldıb yenidən çağır.' % SMS_MAX}
+        bad = [h for h in (m.group(1).lower() for m in LINK.finditer(body)) if h not in self.know]
+        if bad:
+            return {'error': 'SMS göndərilmədi: %s bacarıqlarda yoxdur. Yalnız bacarıqlarda yazılan linki göndər.' % ', '.join(bad)}
+        day = datetime.now(TZ).strftime('%Y-%m-%d')
+        n = rows("SELECT COALESCE(SUM(phone='%s'), 0), COUNT(*) FROM ai_sms WHERE ok=1 AND at LIKE '%s%%'" % (to, day))
+        if self.sent >= SMS_CALL:
+            return {'error': 'SMS göndərilmədi: bir zəngdə ən çox %d SMS göndərilir. Qalan məlumatı səslə de.' % SMS_CALL}
+        if not n or n[0][0] >= SMS_NUMBER or n[0][1] >= SMS_DAY:
+            return {'error': 'SMS göndərilmədi: bu gün üçün hədd dolub. Bunu de və məlumatı səslə de.'}
+        self.sent += 1
+        res = []
+
+        def go():
+            res.append(sms.send(to, body))
+            try:
+                with closing(sqlite3.connect(DB, timeout=5)) as c, c:
+                    c.execute('INSERT INTO ai_sms(at, caller, phone, body, ok, info) VALUES(?,?,?,?,?,?)', (
+                        datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), self.caller, to, body, int(res[0][0]), res[0][1]))
+            except sqlite3.Error as e:
+                log('zəng %d: SMS qeydi yazılmadı: %s' % (self.addr[1], e))
+            log('zəng %d: SMS → %s***%s: %s' % (self.addr[1], to[:5], to[-2:], 'getdi' if res[0][0] else res[0][1]))
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(2.5)                                    # şlüz adətən dərhal cavab verir; gecikərsə, zəng gözləmir
+        if res and not res[0][0]:
+            self.sent -= 1
+            return {'error': 'SMS göndərilmədi. Üzr istə və məlumatı səslə de.'}
+        return self.play('sms', lang, 'SMS göndərildi.')
 
     def finish(self):
         what, e, _ = self.after
@@ -651,6 +707,7 @@ class Call(threading.Thread):
         self.load_staff()
         texts, self.answers = split_ready(*skills())
         text = instruction(self.exts, texts, self.answers, who(self.caller, self.staff), offline(self.exts))
+        self.know = text.lower()
         if self.said:
             text += '\n\nZəng başlayıb və sən artıq bunu demisən: «%s» Təkrar etmə, zəng edənin sözünə cavab ver.' % self.said
         self.ws = WebSocket(HOST, PATH, [('x-goog-api-key', KEY)])
