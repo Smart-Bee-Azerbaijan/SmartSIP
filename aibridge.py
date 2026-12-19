@@ -181,7 +181,7 @@ def who(caller, staff):
     """Zəng edən haqqında təlimat sətri."""
     d = re.sub(r'\D', '', caller)
     if d in staff:
-        return ('Zəng edən: öz əməkdaşımız%s, daxili nömrəsi %s. Bunu özün elan etmə. Mesaj yazanda nömrəsini%s soruşma, phone sahəsinə %s yaz. '
+        return ('Zəng edən: öz əməkdaşımız%s, daxili nömrəsi %s. Bunu özün elan etmə. Mesaj yazanda nömrəsini%s soruşma, phone sahəsinə %s yaz; amma özü başqa əlaqə nömrəsi (məsələn, mobil) desə, phone sahəsinə dediyi nömrəni yaz. '
                 'Mesaj başqa əməkdaşa aiddirsə, kimə olduğunu message-də yaz.' % (
                     ', adı %s' % staff[d] if staff[d] else '', d, ' və adını' if staff[d] else '', d))
     if len(d) >= 7 and phone_ok(d, ()):
