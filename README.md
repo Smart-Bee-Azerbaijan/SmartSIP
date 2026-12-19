@@ -159,6 +159,8 @@ sudo python3 /opt/smartsip/sms.py 0501234567 "Ofis nömrənizə zəng gəlib"
 
 **Receipt for a message.** When the operator takes a message and the callback number is a local mobile, the caller also gets a one-line text that the request was recorded (in the caller's language; the same daily limits apply). Turn it off with `SMARTSIP_AI_SMS_NOTICE=0`.
 
+**Daily report.** The overview page shows, per day, the call traffic (calls, answered, incoming, outgoing, internal, talk time) next to what the AI operator used: its calls, talk time, tokens and an estimated cost. Every AI call is kept in the `ai_calls` table with the token counts the model reported; the cost is those tokens times a price list in US dollars per million tokens, which you keep current in `.env` (`SMARTSIP_AI_PRICE_IN_TEXT`, `_IN_AUDIO`, `_OUT_TEXT`, `_OUT_AUDIO`; `SMARTSIP_AI_USD_RATE` converts to local currency). It is an estimate, not the provider's invoice.
+
 From Python: `import sms; ok, info = sms.send(number, text)`. Local numbers are converted to international form (`SMARTSIP_SMS_COUNTRY`, default `994`). Texts are limited to 480 characters; the key is never logged.
 
 ## Security

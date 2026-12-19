@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import push
 
-VERSION = '0.8.6'
+VERSION = '0.8.7'
 
 
 def env(name, default=None):
@@ -162,6 +162,64 @@ def query_cdr(q):
         if total > offset and len(out) < limit:
             out.append(dict(r, rec=f or '', sname=names.get(r['src'], ''), dname=names.get(r['dst'], '')))
     return {'total': total, 'rows': out}
+
+
+def price(name, default):
+    try:
+        return max(0.0, float(env(name) or default))
+    except ValueError:
+        return default
+
+
+# AI operatorun xərci: 1 milyon token üçün ABŞ dolları. Modelin qiyməti dəyişəndə .env-də yenilənir.
+AI_PRICE = {'in_text': price('AI_PRICE_IN_TEXT', 0.75), 'in_audio': price('AI_PRICE_IN_AUDIO', 3.0),
+            'out_text': price('AI_PRICE_OUT_TEXT', 4.5), 'out_audio': price('AI_PRICE_OUT_AUDIO', 12.0)}
+AI_USD_RATE = price('AI_USD_RATE', 1.7)                 # 1 dollar neçə manatdır
+
+
+def ai_cost(r):
+    """Bir zəngin təxmini xərci, dollarla. Model səs/mətn bölgüsü verməyibsə: giriş mətn (təlimat), çıxış səs sayılır."""
+    ai = r['audio_in'] if r['audio_in'] is not None else 0
+    ao = r['audio_out'] if r['audio_out'] is not None else r['tokens_out']
+    return ((r['tokens_in'] - ai) * AI_PRICE['in_text'] + ai * AI_PRICE['in_audio'] +
+            (r['tokens_out'] - ao) * AI_PRICE['out_text'] + ao * AI_PRICE['out_audio']) / 1e6
+
+
+def report(q):
+    """Günlük hesabat: zəng trafiki (zəng tarixçəsindən) və AI operatorun sərfi (ai_calls-dan)."""
+    try:
+        n = max(1, min(int(q.get('days', ['14'])[0]), 92))
+    except ValueError:
+        n = 14
+    today = datetime.now(TZ).date()
+    days = {(today - timedelta(days=i)).isoformat(): {
+        'calls': 0, 'answered': 0, 'in': 0, 'out': 0, 'int': 0, 'talk': 0,
+        'ai_calls': 0, 'ai_seconds': 0, 'tokens_in': 0, 'tokens_out': 0, 'cost': 0.0} for i in range(n)}
+    for r in load_cdr()[0]:
+        d = days.get(r['start'][:10])
+        if d is None:
+            continue
+        d['calls'] += 1
+        d[r['dir']] += 1
+        if r['disp'] == 'ANSWERED':
+            d['answered'] += 1
+            d['talk'] += r['bill']
+    try:
+        with closing(db()) as c:
+            for r in c.execute('SELECT * FROM ai_calls WHERE at >= ?', (min(days),)):
+                d = days.get(r['at'][:10])
+                if d is not None:
+                    d['ai_calls'] += 1
+                    d['ai_seconds'] += r['seconds']
+                    d['tokens_in'] += r['tokens_in']
+                    d['tokens_out'] += r['tokens_out']
+                    d['cost'] += ai_cost(r)
+            since = (c.execute('SELECT MIN(at) FROM ai_calls').fetchone()[0] or '')[:10]
+    except sqlite3.Error:
+        since = ''
+    out = [dict(v, day=k, cost=round(v['cost'], 4)) for k, v in sorted(days.items(), reverse=True)]
+    total = {k: round(sum(d[k] for d in out), 4) for k in out[0] if k != 'day'}
+    return {'days': out, 'total': total, 'since': since, 'rate': AI_USD_RATE, 'price': AI_PRICE}
 
 
 # ---------------------------------------------------------------- status
@@ -1661,6 +1719,8 @@ class H(BaseHTTPRequestHandler):
                 self.send(200, status())
             elif u.path == '/api/cdr':
                 self.send(200, query_cdr(q))
+            elif u.path == '/api/report':
+                self.send(200, report(q))
             elif u.path == '/api/system':
                 self.send(200, system())
             elif u.path == '/api/diag':
@@ -1983,8 +2043,15 @@ const PAGES={
    <div class="card"><h2>Diqqət tələb edənlər <span class="sp"></span><a href="#diag">Diaqnostika</a></h2><div id="issues"><div class="empty">Yoxlanılır…</div></div></div>
    <div class="card"><h2>Aktiv zənglər</h2><div class="scroll" id="chans"></div></div>
   </div>
+  <div class="card"><h2>Günlük hesabat <span class="sp"></span><select id="rp-n"><option value="7">7 gün</option><option value="14" selected>14 gün</option><option value="30">30 gün</option><option value="90">90 gün</option></select></h2>
+   <div class="hint" id="rp-note"></div><div class="scroll"><table id="rp"></table></div></div>
   <div class="card"><h2>Son zənglər <span class="sp"></span><a href="#calls">Hamısı</a></h2><div class="scroll"><table id="recent"></table></div></div>`,
-  enter(){this.calls();this.today()},
+  enter(){this.calls();this.today();this.report();$('#rp-n').onchange=()=>this.report()},
+  async report(){try{const d=await get('/api/report?days='+$('#rp-n').value);if(cur!=='dash')return;
+   const max=Math.max(1,...d.days.map(x=>x.calls)),usd=v=>v?'$'+v.toFixed(v<1?3:2):'–',azn=v=>v?(v*d.rate).toFixed(2)+' ₼':'–',k=v=>v?v>=1e6?(v/1e6).toFixed(2)+' mln':v>=1e3?Math.round(v/1e3)+' min':v:'–';
+   const row=(x,name,b)=>`<tr${b?' style="font-weight:600"':''}><td class="num">${name}</td><td class="num">${x.calls||'–'}${b?'':`<div style="height:4px;margin-top:3px;border-radius:2px;background:var(--ok);opacity:.55;width:${Math.round(x.calls/max*100)}%"></div>`}</td><td class="num">${x.answered||'–'}</td><td class="num">${x.in||'–'}</td><td class="num">${x.out||'–'}</td><td class="num">${x.int||'–'}</td><td class="num">${x.talk?dur(x.talk):'–'}</td><td class="num">${x.ai_calls||'–'}</td><td class="num">${x.ai_seconds?dur(x.ai_seconds):'–'}</td><td class="num">${k(x.tokens_in)} / ${k(x.tokens_out)}</td><td class="num">${usd(x.cost)}</td><td class="num">${azn(x.cost)}</td></tr>`;
+   $('#rp').innerHTML='<thead><tr><th>Gün</th><th>Zəng</th><th>Cavablandı</th><th>Gələn</th><th>Gedən</th><th>Daxili</th><th>Danışıq</th><th>AI zəngi</th><th>AI danışıq</th><th>Token giriş / çıxış</th><th>AI xərci</th><th>Manatla</th></tr></thead><tbody>'+d.days.map(x=>row(x,esc(x.day))).join('')+row(d.total,'Cəmi',1)+'</tbody>';
+   $('#rp-note').textContent='AI xərci təxminidir: modelin bildirdiyi tokenlər qiymət cədvəli ilə hesablanır (1 milyon token: mətn girişi $'+d.price.in_text+', səs girişi $'+d.price.in_audio+', səs çıxışı $'+d.price.out_audio+'; 1 $ = '+d.rate+' ₼). '+(d.since?'Sərf '+d.since+' tarixindən yazılır.':'Sərf hələ yazılmayıb: ilk AI zəngindən sonra görünəcək.')}catch(e){$('#rp-note').textContent='Hesabat yüklənmədi: '+e.message}},
   update(){
    if(!S)return;
    const up=S.regs.filter(r=>r.status==='Registered').length;
@@ -1996,6 +2063,7 @@ const PAGES={
    if(D){const bad=D.checks.filter(c=>c.state==='bad'||c.state==='warn');
     $('#issues').innerHTML=bad.length?bad.map(check).join(''):'<div class="empty">Hər şey qaydasındadır.</div>'}
    if(tick%6===0){this.calls();this.today()}
+   if(tick%60===0)this.report();
   },
   async calls(){try{const d=await get('/api/cdr?limit=8');if(cur!=='dash')return;
    $('#recent').innerHTML='<thead><tr><th>Vaxt</th><th>İstiqamət</th><th>Kimdən</th><th>Kimə</th><th>Nəticə</th><th>Danışıq</th></tr></thead><tbody>'+(d.rows.map(r=>`<tr><td class="num">${esc(r.start)}</td><td>${DIR[r.dir]}</td><td>${who(r.src,r.sname)}</td><td>${who(r.dst,r.dname)}</td><td>${badge(DISP,r.disp)}</td><td class="num">${dur(r.bill)}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">Hələ zəng yoxdur.</td></tr>')+'</tbody>'}catch(e){}},

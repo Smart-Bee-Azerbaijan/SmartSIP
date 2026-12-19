@@ -524,6 +524,7 @@ class Call(threading.Thread):
         self.ws = self.handle = None
         self.ready = self.greeted = self.moving = self.answered = False
         self.tokens = collections.Counter()
+        self.split = set()                              # model səs tokenini ayrıca bildiribsə: audio_in, audio_out
         self.chan = self.peer = self.caller = self.failed = self.unknown = ''
         self.sent, self.know = 0, ''                     # bu zəngdə göndərilən SMS-lər; təlimatın mətni (yalnız oradakı linklər göndərilir)
         self.after = None                               # (əməl, nömrə, son vaxt): səs bitəndən sonra icra olunur
@@ -796,6 +797,25 @@ class Call(threading.Thread):
         u = m.get('usageMetadata') or {}
         for k in ('promptTokenCount', 'responseTokenCount'):
             self.tokens[k] += u.get(k) or 0
+        for k, part in (('audio_in', 'promptTokensDetails'), ('audio_out', 'responseTokensDetails')):
+            if part in u:                               # səs və mətn tokeninin qiyməti fərqlidir
+                self.split.add(k)
+                self.tokens[k] += sum(d.get('tokenCount') or 0 for d in u[part] or [] if d.get('modality') == 'AUDIO')
+
+    def account(self, why):
+        """Zəngin uzunluğunu və modelin sərfini ai_calls-a yazır: paneldəki günlük xərc hesabatı buradan oxunur."""
+        sec = int(time.monotonic() - self.start_at)
+        try:
+            with closing(sqlite3.connect(DB, timeout=5)) as c, c:
+                c.execute('INSERT INTO ai_calls(at, caller, seconds, engine, model, tokens_in, tokens_out, audio_in, audio_out, result) '
+                          'VALUES(?,?,?,?,?,?,?,?,?,?)', (
+                              (datetime.now(TZ) - timedelta(seconds=sec)).strftime('%Y-%m-%d %H:%M:%S'), self.caller, sec,
+                              'elevenlabs' if AGENT else 'gemini', '' if AGENT else MODEL,
+                              self.tokens['promptTokenCount'], self.tokens['responseTokenCount'],
+                              self.tokens['audio_in'] if 'audio_in' in self.split else None,
+                              self.tokens['audio_out'] if 'audio_out' in self.split else None, why[:60]))
+        except sqlite3.Error as e:
+            log('zəng %d: sərf qeydi yazılmadı: %s' % (self.addr[1], e))
 
     def said_all(self):
         """Son cümlə deyilib: zəngi bitirmək və ya köçürmək olar."""
@@ -869,6 +889,8 @@ class Call(threading.Thread):
         log('zəng %d: bitdi (%s), %d s, token giriş/çıxış %d/%d' % (
             self.addr[1], why, time.monotonic() - self.start_at,
             self.tokens['promptTokenCount'], self.tokens['responseTokenCount']))
+        if not self.refuse:
+            self.account(why)
         if why == 'dəstək asıldı' and self.chan:        # səs kəsilib, amma BYE gəlməyib: xətt açıq qalmasın
             asterisk('channel request hangup ' + self.chan)
         self.out.clear()
