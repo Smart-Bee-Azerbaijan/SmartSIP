@@ -48,6 +48,7 @@ SMS_CALL = int(env('SMS_PER_CALL', '2'))          # zəng edənin istəyi ilə S
 SMS_NUMBER = int(env('SMS_PER_NUMBER', '3'))
 SMS_DAY = int(env('SMS_PER_DAY', '50'))
 SMS_MAX = 300
+SMS_NOTICE = env('SMS_NOTICE', '1') != '0'         # mesaj yazılanda mobil nömrəyə «müraciətiniz qeydə alındı» SMS-i
 MOBILE = re.compile(r'^994(10|50|51|55|60|70|77|99)\d{7}$')     # yalnız yerli mobil nömrə: xaricə və şəhər nömrəsinə SMS getmir
 LINK = re.compile(r'(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:/\S*)?', re.I)
 PROMPT = env('PROMPT', 'Sən ofisin telefon köməkçisisən. Azərbaycan dilində, nəzakətli və qısa danış: bir cavabda bir-iki '
@@ -86,6 +87,8 @@ SMS_RULE = """- Zəng edən linkin və ya məlumatın SMS ilə göndərilməsini
 
 
 LANGS = ('az', 'ru', 'en')
+NOTICE = {'az': 'Müraciətiniz qeydə alındı. Əməkdaşımız sizinlə əlaqə saxlayacaq.', 'ru': 'Ваше обращение принято. Наш сотрудник свяжется с вами.',
+          'en': 'Your request has been recorded. Our team will contact you.'}
 # Bacarıqda əməkdaş sətri: «101: Ad Soyad, şirkət». Operator həmin nömrəni bu adla tanıyır; «101: -» adı gizlədir.
 PERSON = re.compile(r'^(\d{2,6})[ \t]*:[ \t]*(\S.*)$', re.M)
 # Bacarıqda hazır cavab: «@ad nə vaxt deyilir» sətri, altında «az: …», «ru: …», «en: …».
@@ -590,6 +593,9 @@ class Call(threading.Thread):
             except sqlite3.Error as e:
                 log('zəng %d: mesaj yazılmadı: %s' % (self.addr[1], e))
                 return {'error': 'Mesaj yadda saxlanmadı. Üzr istə və sonra zəng etməsini xahiş et.'}
+            to = sms.msisdn(phone)
+            if SMS_NOTICE and sms.ready() and MOBILE.match(to) and self.sms_room(to):
+                self.sms_go(to, NOTICE.get(a.get('lang')) or NOTICE['az'])
             return self.play('mesaj', a.get('lang'), 'Mesaj yadda saxlanıldı.')
         if name == 'send_sms':
             return self.sms(text('phone', 40), text('text', 1000), a.get('lang'))
@@ -615,25 +621,13 @@ class Call(threading.Thread):
             return self.play('sagol', a.get('lang'), 'Zəng bitir.')
         return {'error': 'Belə alət yoxdur.'}
 
-    def sms(self, phone, body, lang):
-        """Zəng edənin istədiyi SMS. Nömrə yerli mobil olmalı, link bacarıqlarda yazılmalı, say həddi keçilməməlidir."""
-        to = sms.msisdn(phone or self.caller)
-        if not sms.ready():
-            return {'error': 'SMS göndərmək hazırda mümkün deyil. Məlumatı səslə de.'}
-        if not MOBILE.match(to):
-            return {'error': 'SMS göndərilmədi: mobil nömrə lazımdır. Nömrəni kodu ilə, tam deməsini xahiş et və təkrar edib təsdiqlət.'}
-        if not body or len(body) > SMS_MAX:
-            return {'error': 'SMS göndərilmədi: mətn boşdur və ya %d işarədən uzundur. Qısaldıb yenidən çağır.' % SMS_MAX}
-        bad = [h for h in (m.group(1).lower() for m in LINK.finditer(body)) if h not in self.know]
-        if bad:
-            return {'error': 'SMS göndərilmədi: %s bacarıqlarda yoxdur. Yalnız bacarıqlarda yazılan linki göndər.' % ', '.join(bad)}
-        day = datetime.now(TZ).strftime('%Y-%m-%d')
-        n = rows("SELECT COALESCE(SUM(phone='%s'), 0), COUNT(*) FROM ai_sms WHERE ok=1 AND at LIKE '%s%%'" % (to, day))
-        if self.sent >= SMS_CALL:
-            return {'error': 'SMS göndərilmədi: bir zəngdə ən çox %d SMS göndərilir. Qalan məlumatı səslə de.' % SMS_CALL}
-        if not n or n[0][0] >= SMS_NUMBER or n[0][1] >= SMS_DAY:
-            return {'error': 'SMS göndərilmədi: bu gün üçün hədd dolub. Bunu de və məlumatı səslə de.'}
-        self.sent += 1
+    def sms_room(self, to):
+        """Günlük hədd dolmayıb: bu nömrəyə və cəmi."""
+        n = rows("SELECT COALESCE(SUM(phone='%s'), 0), COUNT(*) FROM ai_sms WHERE ok=1 AND at LIKE '%s%%'" % (to, datetime.now(TZ).strftime('%Y-%m-%d')))
+        return bool(n) and n[0][0] < SMS_NUMBER and n[0][1] < SMS_DAY
+
+    def sms_go(self, to, body, wait=0):
+        """SMS-i arxa planda göndərir və ai_sms-ə yazır. wait saniyə ərzində cavab gəlsə, nəticə siyahıdadır."""
         res = []
 
         def go():
@@ -647,7 +641,28 @@ class Call(threading.Thread):
             log('zəng %d: SMS → %s***%s: %s' % (self.addr[1], to[:5], to[-2:], 'getdi' if res[0][0] else res[0][1]))
         th = threading.Thread(target=go, daemon=True)
         th.start()
-        th.join(2.5)                                    # şlüz adətən dərhal cavab verir; gecikərsə, zəng gözləmir
+        if wait:
+            th.join(wait)
+        return res
+
+    def sms(self, phone, body, lang):
+        """Zəng edənin istədiyi SMS. Nömrə yerli mobil olmalı, link bacarıqlarda yazılmalı, say həddi keçilməməlidir."""
+        to = sms.msisdn(phone or self.caller)
+        if not sms.ready():
+            return {'error': 'SMS göndərmək hazırda mümkün deyil. Məlumatı səslə de.'}
+        if not MOBILE.match(to):
+            return {'error': 'SMS göndərilmədi: mobil nömrə lazımdır. Nömrəni kodu ilə, tam deməsini xahiş et və təkrar edib təsdiqlət.'}
+        if not body or len(body) > SMS_MAX:
+            return {'error': 'SMS göndərilmədi: mətn boşdur və ya %d işarədən uzundur. Qısaldıb yenidən çağır.' % SMS_MAX}
+        bad = [h for h in (m.group(1).lower() for m in LINK.finditer(body)) if h not in self.know]
+        if bad:
+            return {'error': 'SMS göndərilmədi: %s bacarıqlarda yoxdur. Yalnız bacarıqlarda yazılan linki göndər.' % ', '.join(bad)}
+        if self.sent >= SMS_CALL:
+            return {'error': 'SMS göndərilmədi: bir zəngdə ən çox %d SMS göndərilir. Qalan məlumatı səslə de.' % SMS_CALL}
+        if not self.sms_room(to):
+            return {'error': 'SMS göndərilmədi: bu gün üçün hədd dolub. Bunu de və məlumatı səslə de.'}
+        self.sent += 1
+        res = self.sms_go(to, body, 2.5)                # şlüz adətən dərhal cavab verir; gecikərsə, zəng gözləmir
         if res and not res[0][0]:
             self.sent -= 1
             return {'error': 'SMS göndərilmədi. Üzr istə və məlumatı səslə de.'}

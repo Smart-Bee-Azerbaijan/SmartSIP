@@ -157,6 +157,8 @@ sudo python3 /opt/smartsip/sms.py 0501234567 "Ofis nömrənizə zəng gəlib"
 
 **Text message on request.** Once the gateway is configured, the AI operator can text a caller who asks for it ("send me the link"): it confirms the mobile number, then sends a short message and says so. Guard rails: local mobile numbers only, at most 300 characters, links only to sites that appear in the operator's skills, and limits of 2 per call, 3 per number per day and 50 per day (`SMARTSIP_AI_SMS_PER_CALL`, `_SMS_PER_NUMBER`, `_SMS_PER_DAY`). Every message is kept in the `ai_sms` table.
 
+**Receipt for a message.** When the operator takes a message and the callback number is a local mobile, the caller also gets a one-line text that the request was recorded (in the caller's language; the same daily limits apply). Turn it off with `SMARTSIP_AI_SMS_NOTICE=0`.
+
 From Python: `import sms; ok, info = sms.send(number, text)`. Local numbers are converted to international form (`SMARTSIP_SMS_COUNTRY`, default `994`). Texts are limited to 480 characters; the key is never logged.
 
 ## Security
