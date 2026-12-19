@@ -48,6 +48,9 @@ SMS_CALL = int(env('SMS_PER_CALL', '2'))          # zəng edənin istəyi ilə S
 SMS_NUMBER = int(env('SMS_PER_NUMBER', '3'))
 SMS_DAY = int(env('SMS_PER_DAY', '50'))
 SMS_MAX = 300
+NOTES = env('SUMMARY_MODEL', 'gemini-flash-lite-latest')    # zəng bitəndə söhbətdən iki cümləlik xülasə yazır; '0': yazılmır
+RECALL_DAYS = int(env('RECALL_DAYS', '14'))        # eyni nömrənin əvvəlki zənglərinin xülasəsi operatora neçə gün göstərilir; 0: göstərilmir
+HOURS = env('HOURS')                               # ofisin iş vaxtı, məs. «1-5 10:00-18:00» (1 = bazar ertəsi); boşdursa, rejim yoxdur
 SMS_NOTICE = env('SMS_NOTICE', '1') != '0'         # mesaj yazılanda mobil nömrəyə «müraciətiniz qeydə alındı» SMS-i
 MOBILE = re.compile(r'^994(10|50|51|55|60|70|77|99)\d{7}$')     # yalnız yerli mobil nömrə: xaricə və şəhər nömrəsinə SMS getmir
 LINK = re.compile(r'(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:/\S*)?', re.I)
@@ -105,36 +108,51 @@ STANDARD = {
 }
 
 
-def rows(sql):
+def rows(sql, args=()):
     try:
         with closing(sqlite3.connect('file:%s?mode=ro' % DB, uri=True, timeout=3)) as c:
-            return c.execute(sql).fetchall()
+            return c.execute(sql, args).fetchall()
     except sqlite3.Error as e:
         log('baza oxunmadı: %s' % e)
         return []
 
 
-def skills():
-    """(bacarıqların mətni, hazır cavablar). Hazır cavabın özü təlimata düşmür: uzun təlimat hər cavabda yenidən ödənilir."""
-    texts, answers = [], {k: {'when': '', **v} for k, v in STANDARD.items()}
+def brief(body):
+    """Rəfdəki bacarığın təlimatda qalan qısa təsviri: ilk abzas (başlıq sətri atılır)."""
+    lines = [l.strip() for l in body.split('\n\n')[0].splitlines() if l.strip()]
+    if len(lines) > 1 and lines[0] == lines[0].upper():
+        lines = lines[1:]
+    text = ' '.join(lines)
+    return text if len(text) <= 320 else text[:320].rsplit(' ', 1)[0] + '…'
+
+
+def skills(opened=None):
+    """(bacarıqların mətni, hazır cavablar, rəf). Hazır cavabın özü təlimata düşmür: uzun təlimat hər cavabda yenidən ödənilir.
+    Rəf {ad: mətn}: «yalnız lazım olanda» işarəli bacarıqlar; təlimata qısa təsviri düşür, mətni zəngdə open_skill gətirir.
+    opened None-dırsa, rəf işləmir və hamısı təlimata yazılır; yoxsa artıq açılmış adlar da tam yazılır."""
+    texts, answers, shelf = [], {k: {'when': '', **v} for k, v in STANDARD.items()}, {}
     exts = {e for (e,) in rows('SELECT ext FROM extensions')}
-    for name, body in rows('SELECT name, body FROM ai_skills WHERE enabled=1 ORDER BY id'):
+    listed = rows('SELECT name, body, lazy FROM ai_skills WHERE enabled=1 ORDER BY id') or [
+        r + (0,) for r in rows('SELECT name, body FROM ai_skills WHERE enabled=1 ORDER BY id')]     # baza hələ köhnə sxemdədir
+    for name, body, lazy in listed:
         for key, when, lines in ANSWER.findall(body):
             answers[key] = {'when': '' if key in STANDARD else when.strip(),
                             **{l[:2]: l[3:].strip() for l in lines.splitlines() if l[3:].strip()}}
         body = PERSON.sub(lambda m: '' if m.group(1) in exts else m.group(0), ANSWER.sub('', body)).strip()
-        if body:
+        if body and lazy and opened is not None and name not in opened:
+            shelf[name] = body
+        elif body:
             texts.append('# Bacarıq: %s\n%s' % (name, body))
-    return texts, answers
+    return texts, answers, shelf
 
 
-def split_ready(texts, answers):
+def split_ready(texts, answers, shelf=None):
     """Səsi hələ tam yazılmamış cavab alətə düşmür: mətni təlimata yazılır və model onu özü deyir."""
     wait = [k for k, a in answers.items() if a['when'] and not all(saved(answer_key(a[l])) for l in LANGS if l in a)]
     if wait:
         texts = texts + ['# Cavablar\n' + '\n'.join('- %s: «%s»' % (answers[k]['when'], next(answers[k][l] for l in LANGS if l in answers[k]))
                                                     for k in wait)]
-    return texts, {k: a for k, a in answers.items() if k not in wait}
+    return texts, {k: a for k, a in answers.items() if k not in wait}, shelf or {}
 
 
 def staff_names():
@@ -190,18 +208,53 @@ def who(caller, staff):
     return 'Zəng edən: nömrəsi görünmür. Geri zəng lazımdırsa, nömrəsini soruş; «bu nömrəyə» desə, nömrənin görünmədiyini de.'
 
 
-def instruction(exts, texts, answers, caller='', off=()):
+def closed(now=None):
+    """Ofis indi bağlıdırsa, iş vaxtının mətni; açıqdırsa və ya iş vaxtı yazılmayıbsa, ''."""
+    m = re.fullmatch(r'\s*([1-7])\s*-\s*([1-7])\s+(\d{1,2}):?(\d{2})?\s*-\s*(\d{1,2}):?(\d{2})?\s*', HOURS)
+    if not m:
+        return ''
+    n = now or datetime.now(TZ)
+    d1, d2, h1, m1, h2, m2 = (int(x or 0) for x in m.groups())
+    if d1 <= n.weekday() + 1 <= d2 and (h1, m1) <= (n.hour, n.minute) < (h2, m2):
+        return ''
+    return '%s–%s, %02d:%02d–%02d:%02d' % (DAYS[d1 - 1], DAYS[d2 - 1], h1, m1, h2, m2)
+
+
+def recall(caller):
+    """Eyni nömrənin son zənglərinin xülasəsi: təkrar zəng edən hər şeyi yenidən danışmasın."""
+    d = re.sub(r'\D', '', caller)
+    if not RECALL_DAYS or len(d) < 3:
+        return ''
+    since = (datetime.now(TZ) - timedelta(days=RECALL_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+    past = rows("SELECT at, summary FROM ai_calls WHERE caller=? AND at>=? AND summary<>'' AND summary NOT LIKE 'Məzmunsuz%' "
+                'ORDER BY id DESC LIMIT 3', (caller, since))
+    if not past:
+        return ''
+    return ('Bu nömrədən əvvəlki zənglər (yalnız sənin üçün, özün birinci xatırlatma): %s Zəng edən əvvəlki söhbətə istinad etsə və ya eyni '
+            'mövzunu davam etdirsə, xatırladığını göstər və artıq dediyini yenidən soruşma. Nömrə ortaq ola bilər: adını soruşmadan '
+            'əvvəlki zəngin onun olduğunu güman etmə.' % ' '.join('%s.%s %s: %s' % (a[8:10], a[5:7], a[11:16], t) for a, t in past))
+
+
+def instruction(exts, texts, answers, caller='', off=(), shelf=None, shut=''):
     """Hər zəngdə yenidən yığılır: paneldəki dəyişiklik növbəti zəngdə işləyir."""
     n = datetime.now(TZ)        # model tarixi özü bilmir
     out = [PROMPT, RULES + ('\n' + SMS_RULE if sms.ready() else ''), 'Zəngin başladığı vaxt: %s, %s.' % (n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])]
     if caller:
         out.append(caller)
+    if shut:
+        out.append('Ofis hazırda bağlıdır (iş vaxtı: %s). Zəngi əməkdaşa köçürmə və «birləşdirim» demə: bağlı olduğunu bir cümlə ilə de, '
+                   'özün cavab verə bildiyin suala cavab ver, qalanı üçün mesaj götür və iş vaxtında zəng ediləcəyini bildir.' % shut)
     named = ['%s — %s%s' % (e, x, ' (telefonu hazırda qoşulu deyil: köçürmə, mesaj təklif et)' if e in off else '') for e, x in exts.items() if x]
     if named:
         out.append('Köçürmək mümkün olan daxili nömrələr:\n' + '\n'.join(named))
     if len(named) < len(exts):
         out.append('Adı yazılmamış daxili nömrələr (yalnız zəng edən nömrəni özü desə, köçür): ' + ', '.join(e for e, x in exts.items() if not x))
     out += texts
+    if shelf:
+        out.append('# Bilik bölmələri\nAşağıdakı mövzuların ətraflı mətni hələ səndə yoxdur, yalnız qısa təsviri var. Zəng edən bu mövzulardan '
+                   'birinə toxunan kimi, cavab verməzdən əvvəl open_skill çağır: mətn sənə gələcək, cavabı ona əsasən ver. Mətni açmadan bu '
+                   'mövzuda fakt (qiymət, ünvan, şərt, qayda) demə və «bilmirəm» də demə: əvvəl aç. Eyni bölməni bir zəngdə bir dəfə aç.\n' +
+                   '\n'.join('- %s: %s' % (k, brief(v)) for k, v in shelf.items()))
     ready = ['- %s: %s' % (k, a['when']) for k, a in answers.items() if a['when']]
     if ready:
         out.append('# Hazır səs yazıları\nZəng edənin sözü aşağıdakı hallardan birinə uyğundursa, özün heç nə demə: play_answer çağır və sus, '
@@ -210,7 +263,7 @@ def instruction(exts, texts, answers, caller='', off=()):
     return '\n\n'.join(out)
 
 
-def tools(exts, answers):
+def tools(exts, answers, shelf=None):
     lang = {'lang': 'Zəng edənin son cümləsinin dili: az, ru və ya en'}
 
     def fn(name, desc, props, need):
@@ -227,6 +280,11 @@ def tools(exts, answers):
             'phone': 'SMS göndəriləcək mobil nömrə; zəng edənin öz nömrəsidirsə, boş saxla', 'text': 'SMS-in mətni, ən çox %d işarə' % SMS_MAX}, ['text']))
     if exts:
         out.append(fn('transfer_call', 'Zəngi əməkdaşın daxili nömrəsinə köçürür. «Birləşdirirəm» cümləsini səs yazısı deyir, özün demə.', {'extension': 'Daxili nömrə, siyahıdan'}, ['extension']))
+    if shelf:
+        f = fn('open_skill', 'Bilik bölməsinin tam mətnini gətirir. Bölmənin mövzusuna aid sualda cavabdan əvvəl çağırılır.', {'name': 'Bölmənin adı'}, ['name'])
+        f['parameters']['properties']['name']['enum'] = list(shelf)
+        del f['behavior']                               # model cavabı gözləyir: mətn gəlməmiş danışmasın
+        out.append(f)
     ready = [k for k, a in answers.items() if a['when']]
     if ready:
         f = fn('play_answer', 'Hazır səs yazısını zəng edənə səsləndirir.', {'id': 'Yazının adı'}, ['id'])
@@ -481,6 +539,26 @@ def speak(text):
     return raw
 
 
+def note(rid, said, port):
+    """Söhbətdən iki cümləlik xülasə yazır (ai_calls.summary). Söhbətin özü heç yerdə saxlanmır."""
+    ask = ('Aşağıda ofisin telefon operatoru (süni intellekt) ilə zəng edənin söhbətinin mətni var; səsdən yazıldığı üçün sözlər səhv ola bilər. '
+           'Azərbaycan dilində ən çox iki qısa cümlə ilə yaz: zəng edən nə istədi və zəng nə ilə bitdi (cavab verildi, mesaj yazıldı, '
+           'kimə köçürüldü, SMS getdi). Zəng edən adını deyibsə, saxla. Telefon nömrəsi yazma. Giriş sözü, siyahı və dırnaq işlətmə. '
+           'Zəng edən mənalı heç nə deməyibsə, yalnız bunu yaz: Məzmunsuz zəng.\n\n' + '\n'.join(said)[-6000:])
+    try:
+        req = urllib.request.Request('https://%s/v1beta/models/%s:generateContent' % (HOST, NOTES),
+                                     json.dumps({'contents': [{'parts': [{'text': ask}]}]}).encode(),
+                                     {'x-goog-api-key': KEY, 'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            text = ' '.join(p.get('text', '') for p in json.loads(r.read().decode())['candidates'][0]['content']['parts']).strip()
+        text = ' '.join(re.sub(r'\+?\d[\d \-()]{6,}\d', '***', text).split())[:400]
+        if text:
+            with closing(sqlite3.connect(DB, timeout=5)) as c, c:
+                c.execute('UPDATE ai_calls SET summary=? WHERE id=?', (text, rid))
+    except Exception as e:
+        log('zəng %d: xülasə yazılmadı: %s' % (port, str(e)[:120]))
+
+
 def recorder():
     """Hazır cavabları zəng olmayan vaxt bir-bir səsləndirib saxlayır. Paneldə dəyişən cavab bir dəqiqəyə yenidən yazılır."""
     tries = collections.Counter()
@@ -531,7 +609,9 @@ class Call(threading.Thread):
         self.turn_over = self.quiet = False
         self.exts, self.staff = {}, {}                  # köçürmək olan nömrələr; zəng edən də daxil, hamısı
         self.first, self.said = None, ''               # yaddaşdan səslənmiş ilk cümlə
-        self.answers = {}
+        self.answers, self.shelf, self.opened = {}, {}, set()   # rəfdəki bacarıqlar və bu zəngdə açılanlar
+        self.script, self.heard, self.told = [], '', ''          # söhbətin mətni: yalnız zəng bitəndə xülasə üçün, saxlanmır
+        self.shut = ''                                  # ofis bağlıdırsa, iş vaxtı
         self.clip = self.fresh = self.spoke = False     # növbədə hazır yazı var; yeni növbə başlayır; model bu növbədə danışıb
         self.more = False                               # alətdən sonra modelin özü də danışacaq
         self.key, self.rec, self.rec_text = '', None, ''
@@ -575,11 +655,14 @@ class Call(threading.Thread):
         self.out += hit[0]
         self.clip = True
         self.turn_over = True
+        self.script.append('Operator: ' + text)
         log('zəng %d: yaddaşdan: %s (%s)' % (self.addr[1], key, lang))
         return {'result': '%s Zəng edən bunu eşitdi: «%s»' % (result, text), 'silent': True}
 
     def tool(self, name, a):
         text = lambda k, n: ' '.join(str(a.get(k) or '').split())[:n]
+        if name in ('take_message', 'transfer_call', 'send_sms', 'end_call'):
+            self.script.append('[operator alət çağırdı: %s %s]' % (name, ' '.join(text(k, 200) for k in ('extension', 'message') if a.get(k))))
         if name == 'take_message':
             if not text('message', 1000):
                 return {'error': 'Mesaj boşdur, mövzunu soruş.'}
@@ -598,6 +681,15 @@ class Call(threading.Thread):
             if SMS_NOTICE and sms.ready() and MOBILE.match(to) and self.sms_room(to):
                 self.sms_go(to, NOTICE.get(a.get('lang')) or NOTICE['az'])
             return self.play('mesaj', a.get('lang'), 'Mesaj yadda saxlanıldı.')
+        if name == 'open_skill':
+            body = self.shelf.get(a.get('name'))
+            if not body:
+                return {'error': 'Belə bölmə yoxdur.', 'plain': True}
+            if a['name'] in self.opened:
+                return {'result': 'Bu bölmə artıq açılıb: yuxarıdakı mətnə əsasən cavab ver.', 'plain': True}
+            self.opened.add(a['name'])
+            self.more = True
+            return {'result': '# Bacarıq: %s\n%s\n\nİndi zəng edənin sualına bu mətnə əsasən cavab ver.' % (a['name'], body), 'plain': True}
         if name == 'send_sms':
             return self.sms(text('phone', 40), text('text', 1000), a.get('lang'))
         if name == 'play_answer' and a.get('id') in self.answers:
@@ -608,6 +700,8 @@ class Call(threading.Thread):
                 return {'error': 'Belə daxili nömrə yoxdur.'}
             if not self.peer:
                 return {'error': 'Köçürmə hazırda alınmır. Mesaj götürməyi təklif et.'}
+            if self.shut:
+                return {'error': 'Köçürülmədi: ofis bağlıdır (iş vaxtı: %s). Bunu de və mesaj götür.' % self.shut}
             if e in offline([e]):
                 return {'error': 'Köçürülmədi: bu telefon hazırda qoşulu deyil. Bunu de və mesaj götürməyi təklif et.'}
             self.after = ('transfer', e, time.monotonic() + 10)
@@ -721,9 +815,11 @@ class Call(threading.Thread):
     def connect(self):
         self.ready = self.moving = False
         self.load_staff()
-        texts, self.answers = split_ready(*skills())
-        text = instruction(self.exts, texts, self.answers, who(self.caller, self.staff), offline(self.exts))
-        self.know = text.lower()
+        texts, self.answers, self.shelf = split_ready(*skills(self.opened))
+        self.shut = '' if re.sub(r'\D', '', self.caller) in self.staff else closed()      # əməkdaş istənilən vaxt köçürülür
+        text = instruction(self.exts, texts, self.answers, '\n\n'.join(x for x in (who(self.caller, self.staff), recall(self.caller)) if x),
+                           offline(self.exts), self.shelf, self.shut)
+        self.know = '\n'.join([text] + list(self.shelf.values())).lower()
         if self.said:
             text += '\n\nZəng başlayıb və sən artıq bunu demisən: «%s» Təkrar etmə, zəng edənin sözünə cavab ver.' % self.said
         self.ws = WebSocket(HOST, PATH, [('x-goog-api-key', KEY)])
@@ -732,12 +828,12 @@ class Call(threading.Thread):
             'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
                 'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}}},
             'systemInstruction': {'parts': [{'text': text}]},
-            'tools': tools(self.exts, self.answers),
+            'tools': tools(self.exts, self.answers, self.shelf),
             'realtimeInputConfig': {'automaticActivityDetection': {
                 'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW', 'silenceDurationMs': 500}},
             'contextWindowCompression': {'slidingWindow': {}},
             'sessionResumption': {'handle': self.handle} if self.handle else {},
-            **({'outputAudioTranscription': {}} if self.rec is not None else {}),
+            **({'outputAudioTranscription': {}, 'inputAudioTranscription': {}} if self.rec is not None or NOTES != '0' else {}),
         }})
 
     def send_mic(self):
@@ -773,9 +869,14 @@ class Call(threading.Thread):
                 if self.rec is not None:
                     self.rec += audio
         self.rec_text += (c.get('outputTranscription') or {}).get('text') or ''
+        self.told += (c.get('outputTranscription') or {}).get('text') or ''
+        self.heard += (c.get('inputTranscription') or {}).get('text') or ''
         h = m.get('sessionResumptionUpdate') or {}
         if h.get('resumable') and h.get('newHandle'):
             self.handle = h['newHandle']
+        if c.get('turnComplete') or c.get('interrupted'):
+            self.script += ['%s: %s' % (w, ' '.join(t.split())) for w, t in (('Zəng edən', self.heard), ('Operator', self.told)) if t.strip()]
+            self.heard = self.told = ''
         if c.get('turnComplete'):
             self.fresh = True
             self.turn_over, self.more = not self.more, False
@@ -789,8 +890,10 @@ class Call(threading.Thread):
             for f in calls:
                 r = self.tool(f.get('name'), f.get('args') or {})
                 log('zəng %d: %s → %s' % (self.addr[1], f.get('name'), 'xəta' if 'error' in r else 'ok'))
-                done.append({'id': f.get('id'), 'name': f.get('name'), 'response': r,
-                             'scheduling': 'SILENT' if r.pop('silent', False) else r.pop('when', 'WHEN_IDLE')})
+                one = {'id': f.get('id'), 'name': f.get('name'), 'response': r}
+                if not r.pop('plain', False):           # gözlənilən (bloklayan) alətin cavabında növbə sahəsi olmur
+                    one['scheduling'] = 'SILENT' if r.pop('silent', False) else r.pop('when', 'WHEN_IDLE')
+                done.append(one)
             self.ws.send({'toolResponse': {'functionResponses': done}})
         if 'goAway' in m:
             self.moving = True
@@ -805,17 +908,22 @@ class Call(threading.Thread):
     def account(self, why):
         """Zəngin uzunluğunu və modelin sərfini ai_calls-a yazır: paneldəki günlük xərc hesabatı buradan oxunur."""
         sec = int(time.monotonic() - self.start_at)
+        said = list(getattr(self, 'history', None) or self.script)
+        said += ['%s: %s' % (w, ' '.join(t.split())) for w, t in (('Zəng edən', self.heard), ('Operator', self.told)) if t.strip()]
+        rid = 0
         try:
             with closing(sqlite3.connect(DB, timeout=5)) as c, c:
-                c.execute('INSERT INTO ai_calls(at, caller, seconds, engine, model, tokens_in, tokens_out, audio_in, audio_out, result) '
+                rid = c.execute('INSERT INTO ai_calls(at, caller, seconds, engine, model, tokens_in, tokens_out, audio_in, audio_out, result) '
                           'VALUES(?,?,?,?,?,?,?,?,?,?)', (
                               (datetime.now(TZ) - timedelta(seconds=sec)).strftime('%Y-%m-%d %H:%M:%S'), self.caller, sec,
                               'elevenlabs' if AGENT else 'gemini', '' if AGENT else MODEL,
                               self.tokens['promptTokenCount'], self.tokens['responseTokenCount'],
                               self.tokens['audio_in'] if 'audio_in' in self.split else None,
-                              self.tokens['audio_out'] if 'audio_out' in self.split else None, why[:60]))
+                              self.tokens['audio_out'] if 'audio_out' in self.split else None, why[:60])).lastrowid
         except sqlite3.Error as e:
             log('zəng %d: sərf qeydi yazılmadı: %s' % (self.addr[1], e))
+        if rid and KEY and NOTES != '0' and any(x.startswith('Zəng edən') for x in said):
+            threading.Thread(target=note, args=(rid, said, self.addr[1]), daemon=True).start()
 
     def said_all(self):
         """Son cümlə deyilib: zəngi bitirmək və ya köçürmək olar."""
@@ -943,11 +1051,13 @@ class ElevenCall(Call):
     def connect(self):
         self.ready, self.cut = False, 0
         self.load_staff()
-        texts, self.answers = skills()
+        texts, self.answers, _ = skills()
+        self.shut = '' if re.sub(r'\D', '', self.caller) in self.staff else closed()
         ready = ['- %s: %s' % (a['when'], next(a[l] for l in LANGS if l in a)) for a in self.answers.values() if a['when']]
         if ready:
             texts.append('# Hazır cavablar\nSual uyğun gəlsə, bu cavabı zəng edənin dilində de.\n' + '\n'.join(ready))
-        text = instruction(self.exts, texts, {}, who(self.caller, self.staff), offline(self.exts)) + ('\n\nRəqəmi və saatı həmişə sözlə yaz, çünki cavabın səslə oxunur: «saat on», «on iki otuz». '
+        text = instruction(self.exts, texts, {}, '\n\n'.join(x for x in (who(self.caller, self.staff), recall(self.caller)) if x),
+                           offline(self.exts), None, self.shut) + ('\n\nRəqəmi və saatı həmişə sözlə yaz, çünki cavabın səslə oxunur: «saat on», «on iki otuz». '
                                                     'Sağollaşanda eyni cavabda end_call da çağır, zəngi açıq qoyma.')
         if not self.peer:
             text += '\n\nBu zəngdə köçürmə alınmır: transfer_call çağırma, mesaj götürməyi təklif et.'

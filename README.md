@@ -159,6 +159,14 @@ sudo python3 /opt/smartsip/sms.py 0501234567 "Ofis nömrənizə zəng gəlib"
 
 **Receipt for a message.** When the operator takes a message and the callback number is a local mobile, the caller also gets a one-line text that the request was recorded (in the caller's language; the same daily limits apply). Turn it off with `SMARTSIP_AI_SMS_NOTICE=0`.
 
+**Skills opened on demand.** A skill marked "only when needed" in the panel leaves just its first paragraph in the instructions; the operator fetches the full text during the call when the caller touches that topic. The model is billed for the whole instruction on every answer, so product descriptions are best kept this way; general rules and the staff list should stay always-on.
+
+**Call summaries and memory.** After each AI call a two-sentence summary (what the caller wanted, how it ended) is written to `ai_calls` and shown in the panel; the conversation itself is not stored. A caller who rings again within `SMARTSIP_AI_RECALL_DAYS` (default 14) is recognised by number and the operator sees the earlier summaries. Set `SMARTSIP_AI_SUMMARY_MODEL=0` to turn summaries off.
+
+**Office hours.** With `SMARTSIP_AI_HOURS="1-5 10:00-18:00"` (1 = Monday) the operator stops transferring outside callers when the office is closed: it says so, answers what it can and takes a message. Staff extensions are always transferred.
+
+**Weekly summary.** With `SMARTSIP_REPORT_PHONE` set (and the SMS gateway configured), a one-message summary of the past week is sent on Monday morning.
+
 **Daily report.** The overview page shows, per day, the call traffic (calls, answered, incoming, outgoing, internal, talk time) next to what the AI operator used: its calls, talk time, tokens and an estimated cost. Every AI call is kept in the `ai_calls` table with the token counts the model reported; the cost is those tokens times a price list in US dollars per million tokens, which you keep current in `.env` (`SMARTSIP_AI_PRICE_IN_TEXT`, `_IN_AUDIO`, `_OUT_TEXT`, `_OUT_AUDIO`; `SMARTSIP_AI_USD_RATE` converts to local currency). It is an estimate, not the provider's invoice.
 
 From Python: `import sms; ok, info = sms.send(number, text)`. Local numbers are converted to international form (`SMARTSIP_SMS_COUNTRY`, default `994`). Texts are limited to 480 characters; the key is never logged.

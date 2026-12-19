@@ -16,8 +16,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 import push
+import sms
 
-VERSION = '0.8.7'
+VERSION = '0.9.0'
 
 
 def env(name, default=None):
@@ -215,11 +216,41 @@ def report(q):
                     d['tokens_out'] += r['tokens_out']
                     d['cost'] += ai_cost(r)
             since = (c.execute('SELECT MIN(at) FROM ai_calls').fetchone()[0] or '')[:10]
+            pending = c.execute('SELECT COUNT(*) FROM ai_messages WHERE done=0').fetchone()[0]
     except sqlite3.Error:
-        since = ''
+        since, pending = '', 0
     out = [dict(v, day=k, cost=round(v['cost'], 4)) for k, v in sorted(days.items(), reverse=True)]
     total = {k: round(sum(d[k] for d in out), 4) for k in out[0] if k != 'day'}
-    return {'days': out, 'total': total, 'since': since, 'rate': AI_USD_RATE, 'price': AI_PRICE}
+    return {'days': out, 'total': total, 'since': since, 'rate': AI_USD_RATE, 'price': AI_PRICE, 'pending': pending}
+
+
+REPORT_PHONE = (env('REPORT_PHONE') or '').strip()      # həftəlik yekunun SMS ilə getdiyi nömrə; boşdursa, göndərilmir
+
+
+def weekly_text(now=None):
+    """Ötən 7 günün (bu gün daxil deyil) bir SMS-lik yekunu."""
+    r = report({'days': ['8']})
+    d = [x for x in r['days'] if x['day'] != (now or datetime.now(TZ)).date().isoformat()][:7]
+    t = {k: sum(x[k] for x in d) for k in ('calls', 'answered', 'talk', 'ai_calls', 'cost')}
+    h, m = divmod(t['talk'] // 60, 60)
+    return ('SmartSIP, heftelik yekun: %d zeng, %d cavablandi, danisiq %d saat %d deq. AI operator: %d zeng, texmini xerc %.2f AZN. '
+            'Geri zeng gozleyen mesaj: %d.' % (t['calls'], t['answered'], h, m, t['ai_calls'], t['cost'] * r['rate'], r['pending']))
+
+
+def weekly_loop():
+    """Bazar ertəsi saat 9-dan sonra, həftədə bir dəfə yekunu SMS ilə göndərir."""
+    while REPORT_PHONE and sms.ready():
+        try:
+            n = datetime.now(TZ)
+            week = '%d-%02d' % n.isocalendar()[:2]
+            with closing(db()) as c:
+                if n.weekday() == 0 and n.hour >= 9 and setting(c, 'weekly_sent') != week:
+                    ok, info = sms.send(REPORT_PHONE, weekly_text(n))
+                    print('Həftəlik yekun: ' + ('göndərildi' if ok else 'göndərilmədi: ' + str(info)), flush=True)
+                    c.execute('INSERT INTO settings(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', ('weekly_sent', week))
+        except Exception as e:
+            print('Həftəlik yekun alınmadı: %s' % e, flush=True)
+        time.sleep(300)
 
 
 # ---------------------------------------------------------------- status
@@ -1122,11 +1153,13 @@ def push_loop():
 
 def ai_get():
     if not os.path.exists(DB):
-        return {'on': bool(AI_EXT), 'ext': AI_EXT, 'skills': [], 'messages': []}
+        return {'on': bool(AI_EXT), 'ext': AI_EXT, 'skills': [], 'messages': [], 'calls': []}
     with closing(db()) as c:
         return {'on': bool(AI_EXT), 'ext': AI_EXT,
-                'skills': [dict(r) for r in c.execute('SELECT id, name, body, enabled, updated FROM ai_skills ORDER BY id')],
-                'messages': [dict(r) for r in c.execute('SELECT * FROM ai_messages ORDER BY done, id DESC LIMIT 200')]}
+                'skills': [dict(r) for r in c.execute('SELECT id, name, body, enabled, lazy, updated FROM ai_skills ORDER BY id')],
+                'messages': [dict(r) for r in c.execute('SELECT * FROM ai_messages ORDER BY done, id DESC LIMIT 200')],
+                'calls': [{'at': r['at'], 'caller': r['caller'], 'seconds': r['seconds'], 'result': r['result'], 'summary': r['summary'],
+                           'cost': round(ai_cost(r), 4)} for r in c.execute('SELECT * FROM ai_calls ORDER BY id DESC LIMIT 100')]}
 
 
 def skill_save(sid, d):
@@ -1140,9 +1173,12 @@ def skill_save(sid, d):
         if c.execute('SELECT 1 FROM ai_skills WHERE name=? AND id<>?', (name, sid or 0)).fetchone():
             raise UserError('Bu adda bacarıq artıq var.')
         if sid is None:
-            c.execute('INSERT INTO ai_skills(name, body, enabled, created, updated) VALUES(?,?,?,?,?)', (name, body, on, now_s(), now_s()))
+            c.execute('INSERT INTO ai_skills(name, body, enabled, lazy, created, updated) VALUES(?,?,?,?,?,?)', (
+                name, body, on, 1 if d.get('lazy') else 0, now_s(), now_s()))
         elif not c.execute('UPDATE ai_skills SET name=?, body=?, enabled=?, updated=? WHERE id=?', (name, body, on, now_s(), sid)).rowcount:
             raise UserError('Bacarıq tapılmadı.')
+        elif 'lazy' in d:                               # göndərilməyibsə, əvvəlki seçim qalır
+            c.execute('UPDATE ai_skills SET lazy=? WHERE id=?', (1 if d['lazy'] else 0, sid))
         c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'ai-skill', name, 'yadda saxlanıldı'))
     return {'ok': True}
 
@@ -2020,14 +2056,16 @@ function outDlg(id){const x=id?R.outbound.find(r=>r.id===id):{name:'',pattern:''
  $('#f-ok').onclick=e=>run(e.target,()=>id?send('PUT','/api/outbound/'+id,body()):send('POST','/api/outbound',body()));
  delBtn('qayda',()=>send('DELETE','/api/outbound/'+id))}
 
-function skillDlg(id){const x=id?A.skills.find(s=>s.id===id):{name:'',body:'',enabled:1};if(!x)return;
+function skillDlg(id){const x=id?A.skills.find(s=>s.id===id):{name:'',body:'',enabled:1,lazy:0};if(!x)return;
  dlg(`<h2>${id?'Bacarıq':'Yeni bacarıq'}</h2><div class="bd">
   <label>Ad<input id="f-name" maxlength="60" value="${esc(x.name)}" placeholder="məs. Şirkət haqqında"></label>
   <label>AI nə bilməli və necə davranmalıdır<textarea id="f-body" rows="14" maxlength="12000" style="width:100%;resize:vertical;font:inherit;line-height:1.45;padding:10px 12px;border:1px solid var(--edge);border-radius:8px;background:transparent;color:inherit">${esc(x.body)}</textarea></label>
   <label class="c"><input type="checkbox" id="f-on"${x.enabled?' checked':''}> Aktivdir</label>
+  <label class="c"><input type="checkbox" id="f-lazy"${x.lazy?' checked':''}> Yalnız lazım olanda oxunsun (xərci azaldır)</label>
+  <div class="hint">«Yalnız lazım olanda»: AI əvvəlcə mətnin ilk abzasını görür, zəng bu mövzuya toxunanda qalanını açır. Məhsul və xidmət təsvirləri üçün seçin; ümumi qaydalar və əməkdaş siyahısı üçün seçməyin. İlk abzas mövzunu aydın desin.</div>
   <div class="hint">Adi mətnlə yazın: xidmətlər, qiymətlər, iş saatları, tez-tez verilən suallar, nəyi deməməli. Növbəti zəngdən işləyir. Məxfi məlumat yazmayın: zəng edən istənilən adam onu soruşa bilər.</div>
   ${foot(id)}`);
- $('#f-x').onclick=closeDlg;const body=()=>({name:val('f-name'),body:$('#f-body').value,enabled:$('#f-on').checked});
+ $('#f-x').onclick=closeDlg;const body=()=>({name:val('f-name'),body:$('#f-body').value,enabled:$('#f-on').checked,lazy:$('#f-lazy').checked});
  $('#f-ok').onclick=e=>run(e.target,()=>id?send('PUT','/api/ai/skills/'+id,body()):send('POST','/api/ai/skills',body()));
  delBtn('bacarıq',()=>send('DELETE','/api/ai/skills/'+id))}
 
@@ -2038,6 +2076,7 @@ const PAGES={
    <div class="tile"><div class="k">Telefonlar</div><div class="v" id="t-ph">–</div><div class="s">qoşulu / cəmi</div></div>
    <div class="tile"><div class="k">Aktiv zənglər</div><div class="v" id="t-ch">–</div><div class="s">hazırda</div></div>
    <div class="tile"><div class="k">Bu gün</div><div class="v" id="t-today">–</div><div class="s" id="t-today-s">&nbsp;</div></div>
+   <div class="tile"><div class="k">Geri zəng gözləyir</div><div class="v" id="t-back">–</div><div class="s"><a href="#ai">mesajlara bax</a></div></div>
   </div>
   <div class="cols">
    <div class="card"><h2>Diqqət tələb edənlər <span class="sp"></span><a href="#diag">Diaqnostika</a></h2><div id="issues"><div class="empty">Yoxlanılır…</div></div></div>
@@ -2048,6 +2087,7 @@ const PAGES={
   <div class="card"><h2>Son zənglər <span class="sp"></span><a href="#calls">Hamısı</a></h2><div class="scroll"><table id="recent"></table></div></div>`,
   enter(){this.calls();this.today();this.report();$('#rp-n').onchange=()=>this.report()},
   async report(){try{const d=await get('/api/report?days='+$('#rp-n').value);if(cur!=='dash')return;
+   $('#t-back').textContent=d.pending;
    const max=Math.max(1,...d.days.map(x=>x.calls)),usd=v=>v?'$'+v.toFixed(v<1?3:2):'–',azn=v=>v?(v*d.rate).toFixed(2)+' ₼':'–',k=v=>v?v>=1e6?(v/1e6).toFixed(2)+' mln':v>=1e3?Math.round(v/1e3)+' min':v:'–';
    const row=(x,name,b)=>`<tr${b?' style="font-weight:600"':''}><td class="num">${name}</td><td class="num">${x.calls||'–'}${b?'':`<div style="height:4px;margin-top:3px;border-radius:2px;background:var(--ok);opacity:.55;width:${Math.round(x.calls/max*100)}%"></div>`}</td><td class="num">${x.answered||'–'}</td><td class="num">${x.in||'–'}</td><td class="num">${x.out||'–'}</td><td class="num">${x.int||'–'}</td><td class="num">${x.talk?dur(x.talk):'–'}</td><td class="num">${x.ai_calls||'–'}</td><td class="num">${x.ai_seconds?dur(x.ai_seconds):'–'}</td><td class="num">${k(x.tokens_in)} / ${k(x.tokens_out)}</td><td class="num">${usd(x.cost)}</td><td class="num">${azn(x.cost)}</td></tr>`;
    $('#rp').innerHTML='<thead><tr><th>Gün</th><th>Zəng</th><th>Cavablandı</th><th>Gələn</th><th>Gedən</th><th>Daxili</th><th>Danışıq</th><th>AI zəngi</th><th>AI danışıq</th><th>Token giriş / çıxış</th><th>AI xərci</th><th>Manatla</th></tr></thead><tbody>'+d.days.map(x=>row(x,esc(x.day))).join('')+row(d.total,'Cəmi',1)+'</tbody>';
@@ -2123,6 +2163,7 @@ const PAGES={
  ai:{title:'AI köməkçi',icon:'bot',html:`
   <div class="card"><div class="note" style="border:0" id="ai-n">Yüklənir…</div></div>
   <div class="card"><h2>Mesajlar <small>AI-ın zəng edənlərdən götürdüyü</small></h2><div class="scroll"><table id="ai-m"></table></div></div>
+  <div class="card"><h2>AI zəngləri <small>qısa xülasə; söhbətin özü saxlanmır</small></h2><div class="scroll"><table id="ai-c"></table></div></div>
   <div class="card"><h2>Bacarıqlar <small>AI-ın bildiyi məlumat və qaydalar</small><span class="sp"></span><button class="p s" id="ai-add">+ Yeni bacarıq</button></h2><div class="scroll"><table id="ai-s"></table></div></div>`,
   enter(){this.reload();$('#ai-add').onclick=()=>skillDlg();$('#ai-s').onclick=e=>{const b=e.target.closest('button[data-id]');if(b)skillDlg(+b.dataset.id)};
    $('#ai-m').onclick=async e=>{const b=e.target.closest('button[data-id]');if(!b)return;b.disabled=true;try{await send('PUT','/api/ai/messages/'+b.dataset.id,{done:!+b.dataset.done})}catch(x){}this.reload()}},
@@ -2131,7 +2172,8 @@ const PAGES={
   draw(){if(!$('#ai-s'))return;
    put('#ai-n',A.on?`AI köməkçi aktivdir: <b>${esc(A.ext)}</b> nömrəsinə zəng edin. Suallara cavab verir, zəngi əməkdaşa köçürür və mesaj götürür.`:'AI köməkçi söndürülüb. Aktivləşdirmək üçün serverdə <code>/opt/smartsip/.env</code> faylında <code>GEMINI_API_KEY</code> və <code>SMARTSIP_AI_EXTENSION</code> yazın.');
    put('#ai-m','<thead><tr><th>Vaxt</th><th>Kim</th><th>Geri zəng</th><th>Mesaj</th><th></th></tr></thead><tbody>'+(A.messages.map(m=>`<tr><td class="num">${esc(m.at)}</td><td>${esc(m.name)||'<span class="m">—</span>'}${m.caller?` <small>${esc(m.caller)}</small>`:''}</td><td class="num">${esc(m.phone||m.caller)}</td><td style="white-space:normal">${esc(m.body)}</td><td><button class="s" data-id="${m.id}" data-done="${m.done}">${m.done?'Yenidən aç':'Həll olundu'}</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Mesaj yoxdur.</td></tr>')+'</tbody>');
-   put('#ai-s','<thead><tr><th>Ad</th><th>Vəziyyət</th><th>Həcm</th><th>Son dəyişiklik</th><th></th></tr></thead><tbody>'+(A.skills.map(s=>`<tr><td><b>${esc(s.name)}</b></td><td><span class="b ${s.enabled?'ok':'off'}">${s.enabled?'Aktiv':'Söndürülüb'}</span></td><td class="num">${s.body.length} simvol</td><td class="num">${esc(s.updated)}</td><td><button class="s" data-id="${s.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Hələ bacarıq yoxdur: AI şirkət haqqında heç nə bilmir.</td></tr>')+'</tbody>')}
+   put('#ai-c','<thead><tr><th>Vaxt</th><th>Kimdən</th><th>Müddət</th><th>Xülasə</th><th>Nəticə</th><th>Xərc</th></tr></thead><tbody>'+((A.calls||[]).map(c=>`<tr><td class="num">${esc(c.at)}</td><td class="num">${esc(c.caller)||'<span class="m">—</span>'}</td><td class="num">${dur(c.seconds)}</td><td style="white-space:normal">${esc(c.summary)||'<span class="m">—</span>'}</td><td>${esc(c.result)}</td><td class="num">${c.cost?'$'+c.cost.toFixed(3):'–'}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">Hələ AI zəngi yazılmayıb.</td></tr>')+'</tbody>');
+   put('#ai-s','<thead><tr><th>Ad</th><th>Vəziyyət</th><th>Həcm</th><th>Son dəyişiklik</th><th></th></tr></thead><tbody>'+(A.skills.map(s=>`<tr><td><b>${esc(s.name)}</b></td><td><span class="b ${s.enabled?'ok':'off'}">${s.enabled?'Aktiv':'Söndürülüb'}</span>${s.lazy?' <small>lazım olanda</small>':''}</td><td class="num">${s.body.length} simvol</td><td class="num">${esc(s.updated)}</td><td><button class="s" data-id="${s.id}">Ayarlar</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Hələ bacarıq yoxdur: AI şirkət haqqında heç nə bilmir.</td></tr>')+'</tbody>')}
  },
  calls:{title:'Zənglər',icon:'phone',html:`
   <div class="card"><form class="bar" id="f">
@@ -2226,4 +2268,5 @@ if __name__ == '__main__':
             migrate()
             threading.Thread(target=sync_ai, daemon=True).start()
             threading.Thread(target=push_loop, daemon=True).start()
+            threading.Thread(target=weekly_loop, daemon=True).start()
         ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
