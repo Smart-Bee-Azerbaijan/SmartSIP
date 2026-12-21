@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.9.0'
+VERSION = '0.9.1'
 
 
 def env(name, default=None):
@@ -479,7 +479,7 @@ FALLBACK_PROFILE = {
                  ['dtmf_mode', 'rfc4733'], ['allow_transfer', 'yes'], ['rtp_symmetric', 'yes'],
                  ['rewrite_contact', 'yes'], ['force_rport', 'yes'], ['direct_media', 'no']],
     'auth': [['auth_type', 'userpass']],
-    'aor': [['max_contacts', '3'], ['qualify_frequency', '30']]}
+    'aor': [['max_contacts', '5'], ['qualify_frequency', '30']]}
 MIGRATIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'migrations')
 _apply_lock = threading.Lock()
 
@@ -1104,8 +1104,9 @@ def sync_ai():
         if not managed():
             return
         with closing(db()) as c:
-            want = render(c.execute('SELECT * FROM extensions').fetchall())[1]
-        if want == read_raw(GEN_DIAL):
+            want = render(c.execute('SELECT * FROM extensions').fetchall())
+        # Migration nömrələrin ayarını dəyişibsə (məs. cihaz limiti), pjsip faylı da yenilənir.
+        if want == (read_raw(GEN_PJSIP), read_raw(GEN_DIAL)):
             return
         there = lambda: 'SmartSIP AI:' in cli('dialplan show ' + DIAL_CONTEXT)
         apply_change('ai', AI_EXT or '-', lambda c: None, lambda: there() == bool(AI_EXT),
