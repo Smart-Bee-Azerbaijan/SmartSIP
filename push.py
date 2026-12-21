@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""SmartSIP push — zəng gələndə iPhone-u Apple VoIP push (APNs) ilə oyadır.
+"""SmartSIP push — zəng gələndə telefonu push ilə oyadır: iPhone-u Apple VoIP push (APNs), Android-i Firebase (FCM) ilə.
 
-iOS fonda açıq bağlantı saxlamağa icazə vermir: tətbiq bağlananda telefon qeydiyyatdan çıxır. Dialplan ([smartsip-push])
-bu faylı AGI kimi işə salır: telefona push göndərilir, tətbiq oyanıb yenidən qoşulanadək gözlənilir və yeni qoşulmanın
-ünvanı SSNEW dəyişənində qaytarılır. Token-ləri SmartSIP (smartsip.py) qeydiyyat ünvanındakı pn-prid parametrindən yığır.
+iOS fonda açıq bağlantı saxlamağa icazə vermir, Android tətbiqi isə batareyaya qənaət üçün fonda qeydiyyatdan çıxır.
+Dialplan ([smartsip-push]) bu faylı AGI kimi işə salır: telefona push göndərilir, tətbiq oyanıb yenidən qoşulanadək
+gözlənilir və yeni qoşulmanın ünvanı SSNEW dəyişənində qaytarılır. Token-ləri SmartSIP (smartsip.py) qeydiyyat
+ünvanındakı pn-provider / pn-prid parametrlərindən yığır.
 Asılılıq yoxdur: APNs HTTP/2 tələb etdiyinə görə curl, imza üçün openssl əmri işlədilir. Ayarlar: .env.example.
 """
-import base64, json, os, re, sqlite3, subprocess, sys, tempfile, time, uuid
+import base64, json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
 from contextlib import closing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,8 +31,27 @@ def conf(name, default=''):
     return (os.environ.get('SMARTSIP_APNS_' + name) or default).strip()
 
 
-def configured():
+def fcm_key():
+    """Firebase xidmət hesabının açarı (JSON); yoxdursa və ya oxunmursa None."""
+    path = (os.environ.get('SMARTSIP_FCM_KEY') or '').strip()
+    if not path:
+        return None
+    try:
+        with open(path, encoding='utf-8') as f:
+            key = json.load(f)
+        return key if all(key.get(k) for k in ('client_email', 'private_key', 'project_id')) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def configured(provider='apns'):
+    if provider == 'fcm':
+        return fcm_key() is not None
     return all(conf(k) for k in ('KEY', 'KEY_ID', 'TEAM_ID', 'TOPIC'))
+
+
+def providers():
+    return [p for p in ('apns', 'fcm') if configured(p)]
 
 
 def state_dir():
@@ -105,9 +125,82 @@ def post(token, payload, sandbox):
     return int(code or 0), reason or r.stderr.decode('utf-8', 'replace').strip()[:200]
 
 
+def fcm_access(key):
+    """Google üçün giriş açarı (1 saatlıq); fayl yaddaşında saxlanılır ki, hər zəngdə yenidən alınmasın."""
+    cache = os.path.join(state_dir(), 'fcm.token')
+    try:
+        with open(cache) as f:
+            until, who, tok = f.read().split('\n')[:3]
+        if who == key['client_email'] and time.time() < int(until) - 120:
+            return tok
+    except (OSError, ValueError):
+        pass
+    now = int(time.time())
+    head = b64(json.dumps({'alg': 'RS256', 'typ': 'JWT'}).encode())
+    body = head + '.' + b64(json.dumps({
+        'iss': key['client_email'], 'scope': 'https://www.googleapis.com/auth/firebase.messaging',
+        'aud': 'https://oauth2.googleapis.com/token', 'iat': now, 'exp': now + 3600}).encode())
+    fd, pem = tempfile.mkstemp(dir=state_dir())         # openssl açarı fayldan oxuyur; 600 hüquqla yaranır, dərhal silinir
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(key['private_key'])
+        r = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', pem], input=body.encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    finally:
+        os.unlink(pem)
+    if r.returncode:
+        raise RuntimeError('FCM açarı oxunmadı: ' + r.stderr.decode('utf-8', 'replace').strip()[:200])
+    form = urllib.parse.urlencode({'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                                   'assertion': body + '.' + b64(r.stdout)}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request('https://oauth2.googleapis.com/token', form), timeout=8) as res:
+            got = json.loads(res.read().decode())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError('Google giriş açarı vermədi: %s %s' % (e.code, e.read().decode('utf-8', 'replace')[:200]))
+    fd, tmp = tempfile.mkstemp(dir=state_dir())
+    with os.fdopen(fd, 'w') as f:
+        f.write('%d\n%s\n%s\n' % (now + int(got.get('expires_in', 3600)), key['client_email'], got['access_token']))
+    os.replace(tmp, cache)
+    return got['access_token']
+
+
+def post_fcm(token, data):
+    """Android telefona yüksək prioritetli data mesajı göndərir, (HTTP kodu, səbəb) qaytarır.
+    Bildiriş göstərilmir: mesaj tətbiqi oyadır, zəng ekranını tətbiq özü açır."""
+    key = fcm_key()
+    if not key:
+        return 0, 'FCM ayarlanmayıb'
+    body = json.dumps({'message': {'token': token, 'data': {k: str(v) for k, v in data.items()},
+                                   'android': {'priority': 'HIGH', 'ttl': '%ds' % WAIT}}}).encode()
+    try:
+        access = fcm_access(key)
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+        return 0, str(e)[:200]
+    req = urllib.request.Request('https://fcm.googleapis.com/v1/projects/%s/messages:send' % key['project_id'], body,
+                                 {'authorization': 'Bearer ' + access, 'content-type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as res:
+            return res.status, ''
+    except urllib.error.HTTPError as e:
+        text = e.read().decode('utf-8', 'replace')
+        try:
+            err = json.loads(text)['error']
+            codes = [d.get('errorCode') for d in err.get('details', []) if d.get('errorCode')]
+            return e.code, (codes or [err.get('status', '')])[0]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return e.code, text[:100]
+    except (urllib.error.URLError, OSError) as e:
+        return 0, str(e)[:200]
+
+
 def send(c, row, payload):
     """Bir telefona göndərir. Tətbiq silinibsə və ya istifadəçi çıxış edibsə, token bazadan silinir."""
     token, sandbox = row['token'], row['sandbox']
+    if row['provider'] == 'fcm':
+        code, reason = post_fcm(token, {'type': 'wake', 'number': payload['number'], 'name': payload['name']})
+        if reason == 'UNREGISTERED':
+            c.execute('DELETE FROM push_tokens WHERE token=?', (token,))
+        return code, reason
     code, reason = post(token, payload, sandbox)
     if code == 400 and reason == 'BadDeviceToken':      # token digər mühitə aid ola bilər (test / mağaza yığımı)
         code, reason = post(token, payload, not sandbox)
@@ -141,7 +234,7 @@ class Agi:
 
 
 def contacts(agi, ext, tokens):
-    """Nömrənin bu token-lərlə qoşulmuş iPhone ünvanları."""
+    """Nömrənin bu token-lərlə qoşulmuş telefon ünvanları."""
     found = agi.cmd('GET FULL VARIABLE "${PJSIP_DIAL_CONTACTS(%s)}"' % ext).split('&')
     return {x for x in found if any('pn-prid=' + t in x for t in tokens)}
 
@@ -149,8 +242,9 @@ def contacts(agi, ext, tokens):
 def main(ext):
     agi = Agi()
     with closing(db()) as c:
-        phones = c.execute('SELECT * FROM push_tokens WHERE ext=?', (ext,)).fetchall()
-        if not phones or not configured():
+        ready = providers()
+        phones = [p for p in c.execute('SELECT * FROM push_tokens WHERE ext=?', (ext,)).fetchall() if p['provider'] in ready]
+        if not phones:
             return
         tokens = [p['token'] for p in phones]
         before = contacts(agi, ext, tokens)

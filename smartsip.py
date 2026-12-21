@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.9.1'
+VERSION = '0.10.0'
 
 
 def env(name, default=None):
@@ -541,7 +541,8 @@ def ring(exts, timeout):
 
 def ring_contexts():
     """Dial(PJSIP/NÖMRƏ) yalnız bir cihazı çaldırır; burada nömrənin qoşulu cihazlarının hamısı SSDIAL-a yığılır.
-    iPhone üçün ayrıca qol: push.py telefonu oyadır, qoşulan kimi o da çalır. Zəng edən bu vaxt adi siqnal eşidir."""
+    Push ilə oyanan telefon (iPhone, batareyaya qənaət edən Android) üçün ayrıca qol: push.py telefonu oyadır,
+    qoşulan kimi o da çalır. Zəng edən bu vaxt adi siqnal eşidir."""
     return ['[%s]' % RING_CONTEXT,
             'exten => _X.,1,Set(SSC=${PJSIP_DIAL_CONTACTS(${EXTEN})})',
             ' same => n,GotoIf($[${LEN(${SSC})} > 0]?push)', ' same => n,Set(SSC=PJSIP/${EXTEN})',
@@ -1116,25 +1117,37 @@ def sync_ai():
         print('Dialplan yenilənmədi: %s' % e, flush=True)
 
 
-TOKEN_RE = re.compile(r'^/registrar/contact/(\d{3,5});@.*?[;"]pn-prid=([0-9A-Fa-f]{64,200})\b', re.M)
+TOKEN_CHARS = r'0-9A-Za-z_:\-'
+TOKEN_RE = re.compile(r'^/registrar/contact/(\d{3,5});@.*?[;"]pn-provider=(apns|fcm);pn-prid=([%s]{64,400})(?![%s])'
+                      % (TOKEN_CHARS, TOKEN_CHARS), re.M)
+_greeted = set()
 
 
 def push_sync():
-    """Qoşulan iPhone-ların push token-lərini bazaya yazır və hansı nömrənin oyadılmalı olduğunu Asterisk-ə (AstDB) bildirir.
+    """Qoşulan telefonların push token-lərini bazaya yazır və hansı nömrənin oyadılmalı olduğunu Asterisk-ə (AstDB) bildirir.
     Qeydiyyat SIP parolu ilə təsdiqləndiyinə görə token üçün ayrıca giriş nöqtəsi lazım deyil."""
-    seen = {t.lower(): e for e, t in TOKEN_RE.findall(cli('database show registrar/contact'))}
+    # Apple token-i hex-dir və böyük-kiçik hərf fərqi yoxdur; Firebase token-i hərfin ölçüsünə həssasdır.
+    seen = {(t.lower() if p == 'apns' else t): (e, p) for e, p, t in TOKEN_RE.findall(cli('database show registrar/contact'))}
+    ready = push.providers()
     with closing(db()) as c:
-        known = {r['token']: r['ext'] for r in c.execute('SELECT token, ext FROM push_tokens')}
-        for t, e in seen.items():
-            if known.get(t) != e:
-                c.execute('INSERT INTO push_tokens(token, ext, updated) VALUES(?,?,?) '
-                          'ON CONFLICT(token) DO UPDATE SET ext=excluded.ext, updated=excluded.updated', (t, e, now_s()))
-        want = {r[0] for r in c.execute('SELECT DISTINCT ext FROM push_tokens')} if push.configured() else set()
+        known = {r['token']: (r['ext'], r['provider']) for r in c.execute('SELECT token, ext, provider FROM push_tokens')}
+        for t, (e, p) in seen.items():
+            if known.get(t) != (e, p):
+                c.execute('INSERT INTO push_tokens(token, ext, provider, updated) VALUES(?,?,?,?) ON CONFLICT(token) '
+                          'DO UPDATE SET ext=excluded.ext, provider=excluded.provider, updated=excluded.updated', (t, e, p, now_s()))
+        want = {r['ext'] for r in c.execute('SELECT DISTINCT ext, provider FROM push_tokens') if r['provider'] in ready}
     have = set(re.findall(r'^/%s/(\d+)\s' % PUSH_CONTEXT, cli('database show ' + PUSH_CONTEXT), re.M))
     for e in want - have:
         cli('database put %s %s 1' % (PUSH_CONTEXT, e))
     for e in have - want:
         cli('database del %s %s' % (PUSH_CONTEXT, e))
+    if 'fcm' in ready:
+        # Android tətbiqi bağlantını yalnız bu salamı alandan sonra buraxır: push işləmirsə, telefon qoşulu qalır.
+        for t in [t for t, (e, p) in seen.items() if p == 'fcm' and t not in _greeted]:
+            _greeted.add(t)
+            code, reason = push.post_fcm(t, {'type': 'hello'})
+            if code != 200:
+                print('Android push yoxlaması alınmadı (…%s): %s %s' % (t[-6:], code, reason), flush=True)
 
 
 def push_loop():
@@ -1143,7 +1156,7 @@ def push_loop():
         try:
             push_sync()
             failed = ''
-            if not push.configured():
+            if not push.providers():
                 return                                  # .env dəyişəndə servis onsuz da yenidən başladılır
         except Exception as e:
             if str(e) != failed:

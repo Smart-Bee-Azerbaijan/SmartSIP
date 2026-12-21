@@ -147,6 +147,16 @@ Create an APNs key at developer.apple.com (*Keys*, *Apple Push Notifications ser
 
 An extension that is registered on several devices rings on all of them, with or without push.
 
+## Android calls (Firebase push)
+
+An Android softphone can hold its connection in the background, but that costs battery. With Firebase configured it does not have to: away from the office network the app unregisters when it leaves the screen, and SmartSIP wakes it the same way as an iPhone.
+
+1. The app registers with its Firebase token: `sip:…;transport=ws;pn-provider=fcm;pn-prid=<token>`.
+2. SmartSIP greets each new token with a `{"type": "hello"}` data message. The app drops its background connection only after a push from this server has reached it, so a server without Firebase, or a phone without Google services, simply stays connected as before.
+3. When the extension is called, `push.py` sends a high-priority `{"type": "wake", "number", "name"}` data message, waits up to 20 seconds for the app to register and adds it to the call.
+
+Create a service-account key in the Firebase console (*Project settings*, *Service accounts*, *Generate new private key*) for the project the app is built with, copy the JSON file to the server (owner `root:asterisk`, mode `640`) and set `SMARTSIP_FCM_KEY` to its path in `/opt/smartsip/.env`. The server needs `openssl` and outgoing access to `oauth2.googleapis.com:443` and `fcm.googleapis.com:443`. Tokens that Firebase reports as unregistered are deleted.
+
 ## SMS notices
 
 `sms.py` sends a short text message through an msm.az-compatible HTTP gateway, for notices such as "your office number had a call" or "you have a message". Nothing is sent automatically: it is a building block. Set `SMARTSIP_SMS_URL`, `SMARTSIP_SMS_USER`, `SMARTSIP_SMS_KEY` and `SMARTSIP_SMS_FROM` in `/opt/smartsip/.env`, then:
