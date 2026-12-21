@@ -47,7 +47,12 @@ def fcm_key():
 def configured(provider='apns'):
     if provider == 'fcm':
         return fcm_key() is not None
-    return all(conf(k) for k in ('KEY', 'KEY_ID', 'TEAM_ID', 'TOPIC'))
+    return bool(conf('TOPIC')) and (by_cert() or all(conf(k) for k in ('KEY', 'KEY_ID', 'TEAM_ID')))
+
+
+def by_cert():
+    """Apple-a açar (.p8) əvəzinə tətbiqin VoIP Services sertifikatı ilə qoşulur: komandada açar limiti dolanda."""
+    return bool(conf('CERT') and conf('CERT_KEY'))
 
 
 def providers():
@@ -111,9 +116,13 @@ def curl_quote(s):
 def post(token, payload, sandbox):
     """Push göndərir, (HTTP kodu, səbəb) qaytarır. Açar əmr sətrində görünməsin deyə curl-ə stdin ilə verilir."""
     host = conf('HOST') or ('https://api.sandbox.push.apple.com' if sandbox else 'https://api.push.apple.com')
-    heads = {'authorization': 'bearer ' + jwt(), 'apns-topic': conf('TOPIC'), 'apns-push-type': 'voip',
+    heads = {'apns-topic': conf('TOPIC'), 'apns-push-type': 'voip',
              'apns-priority': '10', 'apns-expiration': str(int(time.time()) + WAIT)}
     lines = ['url = ' + curl_quote('%s/3/device/%s' % (host, token)), 'data = ' + curl_quote(json.dumps(payload))]
+    if by_cert():
+        lines += ['cert = ' + curl_quote(conf('CERT')), 'key = ' + curl_quote(conf('CERT_KEY'))]
+    else:
+        heads['authorization'] = 'bearer ' + jwt()
     lines += ['header = ' + curl_quote('%s: %s' % h) for h in heads.items()]
     r = subprocess.run(['curl', '-sS', '--http2', '--max-time', '8', '-w', '\n%{http_code}', '-K', '-'],
                        input='\n'.join(lines).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)

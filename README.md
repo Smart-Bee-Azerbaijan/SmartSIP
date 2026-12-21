@@ -145,6 +145,8 @@ The push payload is `{"uuid", "number", "name"}`: a call ID for CallKit and the 
 
 Create an APNs key at developer.apple.com (*Keys*, *Apple Push Notifications service*), copy the `.p8` file to the server, and set `SMARTSIP_APNS_KEY`, `SMARTSIP_APNS_KEY_ID`, `SMARTSIP_APNS_TEAM_ID` and `SMARTSIP_APNS_TOPIC` in `/opt/smartsip/.env`. The server needs `curl` with HTTP/2 and `openssl`, and outgoing access to `api.push.apple.com:443`. Results are written to the Asterisk log as `SmartSIP push: …`.
 
+A team can hold only two APNs keys. When both are taken, use the app's VoIP Services certificate instead: create it under *Certificates* for the app's bundle ID, convert it to PEM, and set `SMARTSIP_APNS_CERT`, `SMARTSIP_APNS_CERT_KEY` and `SMARTSIP_APNS_TOPIC`. The certificate is valid for 13 months and has to be renewed.
+
 An extension that is registered on several devices rings on all of them, with or without push.
 
 ## Android calls (Firebase push)
