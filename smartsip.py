@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.10.5'
+VERSION = '0.11.0'
 
 
 def env(name, default=None):
@@ -284,18 +284,100 @@ def status():
         for l in cli('core show channels concise').splitlines():
             p = l.split('!')
             if len(p) >= 12:
-                chans.append({'chan': p[0], 'exten': p[2], 'state': p[4], 'app': p[5], 'cid': p[7],
+                chans.append({'chan': p[0], 'exten': p[2], 'state': p[4], 'app': p[5], 'cid': p[7], 'bridge': p[12] if len(p) > 12 else '',
                               'dur': int(p[11]) if p[11].isdigit() else 0})
         return {'regs': regs, 'phones': phones, 'channels': chans,
                 'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION, 'managed': managed(), 'routing': routing_managed()}
     return cached('status', 3, read)
 
 
+def live_channels():
+    return [l.split('!')[0] for l in cli('core show channels concise').splitlines() if l.count('!') >= 11]
+
+
+def dial_number(v):
+    n = re.sub(r'[\s()\-]', '', str(v or ''))
+    if n.startswith('+994'):
+        n = '0' + n[4:]
+    elif n.startswith('994') and len(n) == 12:
+        n = '0' + n[3:]
+    if not re.fullmatch(r'\d{3,15}', n):
+        raise UserError('Nömrə yanlışdır. Nümunə: 0551234567 və ya daxili 101.')
+    return n
+
+
+def call_log(action, target, detail):
+    with closing(db()) as c, c:
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), action, target, detail))
+    with _lock:
+        _cache.pop('status', None)
+
+
+def call_start(d):
+    """«Zəng et»: əvvəl əməkdaşın telefonu çalır, götürəndə nömrə yığılır."""
+    ext = str(d.get('from') or '')
+    if ext not in ext_names():
+        raise UserError('Daxili nömrə seçin.')
+    n = dial_number(d.get('to'))
+    cli('channel originate Local/%s@%s extension %s*%s@%s' % (ext, CALLME_CONTEXT, ext, n, CLICK_CONTEXT))
+    call_log('call', ext, 'paneldən zəng: %s -> ***%s' % (ext, n[-3:]))
+    return {'ok': True}
+
+
+def call_announce(d):
+    """Elan zəngi: mətn süni səslə oxunur, nömrəyə zəng gedir, götürəndə elan iki dəfə səslənir."""
+    import hashlib
+    from array import array
+    n = dial_number(d.get('to'))
+    text = ' '.join(str(d.get('text') or '').split())
+    if not 5 <= len(text) <= 500:
+        raise UserError('Elan mətni 5–500 simvol olmalıdır.')
+    folder = os.path.join(STATE, 'sounds', 'panel')
+    path = os.path.join(folder, hashlib.sha256(text.encode()).hexdigest()[:16])
+    if not os.path.exists(path + '.sln'):
+        try:
+            import aibridge
+        except Exception:
+            raise UserError('Səsləndirmə qurulmayıb (AI köməkçi lazımdır).')
+        raw = None
+        for _ in range(2):
+            try:
+                raw = aibridge.speak(text)
+                break
+            except Exception as e:
+                err = str(e)[:120]
+        if not raw:
+            raise UserError('Mətn səsləndirilmədi: ' + err)
+        a = array('h')
+        a.frombytes(raw)
+        if sys.byteorder == 'little':                       # səs şəbəkə sırasındadır, .sln kiçik-sonluq istəyir
+            a.byteswap()
+        os.makedirs(folder, exist_ok=True)
+        with open(path + '.new', 'wb') as f:
+            f.write(b'\0' * 9600 + a.tobytes() + b'\0' * 8000)
+        os.replace(path + '.new', path + '.sln')
+    secs = os.path.getsize(path + '.sln') // 16000
+    cli('channel originate Local/%s@%s application Playback %s&%s' % (n, PANEL_CONTEXT, path, path))
+    call_log('announce', '', 'elan zəngi: ***%s, %d san' % (n[-3:], secs))
+    return {'ok': True, 'seconds': secs}
+
+
+def call_transfer(d):
+    """Canlı zəngin bir tərəfini başqa daxili nömrəyə keçirir; o biri tərəf xətdən düşür."""
+    chan, ext = str(d.get('chan') or ''), str(d.get('ext') or '')
+    if not re.fullmatch(r'[\w/@.:;+\-]{1,120}', chan) or chan not in live_channels():
+        raise UserError('Bu zəng artıq bitib.')
+    if ext not in ext_names() and not (AI_EXT and ext == AI_EXT):
+        raise UserError('Daxili nömrə seçin.')
+    cli('channel redirect %s %s,%s,1' % (chan, DIAL_CONTEXT, ext))
+    call_log('transfer', ext, 'zəng paneldən %s nömrəsinə ötürüldü' % ext)
+    return {'ok': True}
+
+
 def call_hangup(d):
     """Paneldən canlı zəngi bitirir. Kanal adı yalnız hazırda mövcud olan kanallardan biri ola bilər."""
     chan = str(d.get('chan') or '')
-    live = [l.split('!')[0] for l in cli('core show channels concise').splitlines() if l.count('!') >= 11]
-    if not re.fullmatch(r'[\w/@.:;+\-]{1,120}', chan) or chan not in live:
+    if not re.fullmatch(r'[\w/@.:;+\-]{1,120}', chan) or chan not in live_channels():
         raise UserError('Bu zəng artıq bitib.')
     cli('channel request hangup ' + chan)
     with closing(db()) as c, c:
@@ -484,6 +566,8 @@ GEN_PJSIP = os.path.join(GEN_DIR, 'pjsip_extensions.conf')
 GEN_DIAL = os.path.join(GEN_DIR, 'extensions.conf')
 DIAL_CONTEXT = 'smartsip-extensions'
 RING_CONTEXT, PUSH_CONTEXT = 'smartsip-ring', 'smartsip-push'
+# Paneldən başladılan zənglər: elan zəngi, «zəng et» (əvvəl əməkdaşın telefonu çalır) və onun çaldırma qolu.
+PANEL_CONTEXT, CLICK_CONTEXT, CALLME_CONTEXT = 'smartsip-panel', 'smartsip-click', 'smartsip-callme'
 PUSH_AGI = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'push.py')
 EXT_RE = re.compile(r'[1-8]\d{2,4}')
 NAME_BAD = re.compile(r'["<>;\[\]\\\r\n]')
@@ -570,6 +654,14 @@ def ring_contexts():
             ' same => n,Dial(${SSNEW},60)', ' same => n(end),Hangup()', '']
 
 
+def out_context():
+    try:
+        with closing(db()) as c:
+            return setting(c, 'outbound_context', 'internal')
+    except Exception:
+        return 'internal'
+
+
 def render(rows):
     """Bazadakı nömrələrdən (pjsip mətni, dialplan mətni) yaradır."""
     head = ['; SmartSIP tərəfindən yaradılıb. Əl ilə dəyişməyin: növbəti dəyişiklikdə üstündən yazılacaq.', '']
@@ -607,6 +699,13 @@ def render(rows):
         for pat in ('_X', '_X.'):
             d += ['exten => %s,1,NoOp(SmartSIP unknown: ${CALLERID(num)} -> ${EXTEN})' % pat] + tone + [' same => n,Answer()',
                   ' same => n,Set(SSUNKNOWN=${FILTER(0-9,${EXTEN})})', ' same => n,Goto(%s,%s,ai)' % (DIAL_CONTEXT, AI_EXT)]
+    # Paneldən başladılan zənglər. Zəng edənin nömrəsi mütləq yazılır: boş qalsa, xarici xətt zəngi gizli nömrə kimi çıxarır.
+    oc = out_context()
+    d += ['', '[%s]' % PANEL_CONTEXT, 'exten => _X.,1,Set(CALLERID(all)="Panel" <panel>)', ' same => n,Goto(%s,${EXTEN},1)' % oc,
+          '', '[%s]' % CLICK_CONTEXT, 'exten => _X.,1,Set(CALLERID(num)=${CUT(EXTEN,*,1)})',
+          ' same => n,Goto(%s,${CUT(EXTEN,*,2)},1)' % oc,
+          '', '[%s]' % CALLME_CONTEXT, 'exten => _X.,1,Set(CDR_PROP(disable)=1)']
+    d += ring(['${EXTEN}'], 30) + [' same => n,Hangup()']
     return '\n'.join(p) + '\n', '\n'.join(d) + '\n'
 
 
@@ -1713,6 +1812,9 @@ def adopt_routing(dry_run):
 
 WRITE_ROUTES = [
     ('POST', r'/api/hangup', lambda m, d: call_hangup(d)),
+    ('POST', r'/api/call', lambda m, d: call_start(d)),
+    ('POST', r'/api/announce', lambda m, d: call_announce(d)),
+    ('POST', r'/api/transfer', lambda m, d: call_transfer(d)),
     ('POST', r'/api/extensions', lambda m, d: ext_create(d)),
     ('PUT', r'/api/names', lambda m, d: names_save(d)),
     ('PUT', r'/api/extensions/(\d+)', lambda m, d: ext_update(m.group(1), d)),
@@ -2119,12 +2221,12 @@ const PAGES={
   <div class="card" id="dids-c" hidden><h2>Şəhər nömrələri <span class="sp"></span><a href="#route">Yönləndirmə</a></h2><div class="hint" id="dids-n"></div><div class="scroll"><table id="dids"></table></div></div>
   <div class="cols">
    <div class="card"><h2>Diqqət tələb edənlər <span class="sp"></span><a href="#diag">Diaqnostika</a></h2><div id="issues"><div class="empty">Yoxlanılır…</div></div></div>
-   <div class="card"><h2>Aktiv zənglər</h2><div class="scroll" id="chans"></div></div>
+   <div class="card"><h2>Zəng mərkəzi <span class="sp"></span><button type="button" class="s" id="c-call">Zəng et</button> <button type="button" class="s" id="c-ann">Elan zəngi</button></h2><div class="scroll" id="chans"></div></div>
   </div>
   <div class="card"><h2>Günlük hesabat <span class="sp"></span><select id="rp-n"><option value="7">7 gün</option><option value="14" selected>14 gün</option><option value="30">30 gün</option><option value="90">90 gün</option></select></h2>
    <div class="hint" id="rp-note"></div><div class="scroll"><table id="rp"></table></div></div>
   <div class="card"><h2>Son zənglər <span class="sp"></span><a href="#calls">Hamısı</a></h2><div class="scroll"><table id="recent"></table></div></div>`,
-  enter(){this.calls();this.today();this.report();this.dids();$('#rp-n').onchange=()=>this.report();$('#chans').onclick=async e=>{const b=e.target.closest('button[data-ch]');if(!b)return;const ch=b.dataset.ch;if(hx!==ch){hx=ch;$('#chans').innerHTML=chanTable();return}hx='';b.disabled=true;try{await send('POST','/api/hangup',{chan:ch})}catch(x){}loadStatus()}},
+  enter(){this.calls();this.today();this.report();this.dids();$('#rp-n').onchange=()=>this.report();$('#c-call').onclick=()=>callDlg();$('#c-ann').onclick=()=>annDlg();$('#chans').onclick=async e=>{const t=e.target.closest('button[data-x]');if(t)return xferDlg(t.dataset.x);const b=e.target.closest('button[data-ch]');if(!b)return;const ch=b.dataset.ch;if(hx!==ch){hx=ch;$('#chans').innerHTML=chanTable();return}hx='';b.disabled=true;try{await send('POST','/api/hangup',{chan:ch})}catch(x){}loadStatus()}},
   async dids(){try{const r=await get('/api/routes');if(cur!=='dash'||!r.managed)return;
    const n=e=>{if(r.ai&&e===r.ai)return 'AI köməkçi ('+esc(e)+')';const x=r.exts.find(a=>a.ext===e);return esc(e)+(x&&x.name?' — '+esc(x.name):'')};
    const out=r.outbound.map(o=>{const p=o.pattern.replace(/^_/,''),pre=p.replace(/[XZN.!].*$/,''),k=(p.match(/[XZN]/g)||[]).length;return esc(pre)+' + '+k+' rəqəm'});
@@ -2277,7 +2379,31 @@ const PAGES={
 };
 function check(c){return `<div class="chk"><span class="d ${c.state}"></span><div><div class="t">${esc(c.title)}</div><div>${esc(c.detail)}</div>${c.hint?`<div class="h">${esc(c.hint)}</div>`:''}</div></div>`}
 let hx='';
-function chanTable(){return S.channels.length?'<table><thead><tr><th>Kanal</th><th>Zəng edən</th><th>Nömrə</th><th>Vəziyyət</th><th>Başlayandan</th><th></th></tr></thead><tbody>'+S.channels.map(c=>`<tr><td>${esc(c.chan)}</td><td>${esc(c.cid)}</td><td>${esc(c.exten)}</td><td>${({Up:'Danışır',Ring:'Çalır',Ringing:'Çalır'})[c.state]||esc(c.state)}</td><td class="num">${dur(c.dur)}</td><td><button type="button" class="s dng" data-ch="${esc(c.chan)}">${hx===c.chan?'Əminsiniz?':'Bitir'}</button></td></tr>`).join('')+'</tbody></table>':'<div class="empty">Hazırda aktiv zəng yoxdur.</div>'}
+const extOpts=()=>S.phones.filter(p=>p.managed).map(p=>`<option value="${esc(p.ext)}">${esc(p.ext)}${p.name?' · '+esc(p.name):''}</option>`).join('');
+function chanWho(c){const m=c.chan.match(/^PJSIP\/(.+)-[0-9a-f]+$/);if(!m)return c.chan.startsWith('Local/')?'Panel zəngi':esc(c.chan);
+ if(/^[0-9]+$/.test(m[1])){const p=S.phones.find(p=>p.ext===m[1]);return '<b>'+esc(m[1])+'</b>'+(p&&p.name?' <small class="m">'+esc(p.name)+'</small>':'')}
+ return 'Xarici xətt'+(c.cid?' <small class="m">'+esc(c.cid)+'</small>':'')}
+function chanTable(){const L=S.channels.filter(c=>!c.chan.startsWith('Local/')||S.channels.every(x=>x.chan.startsWith('Local/')));
+ if(!L.length)return '<div class="empty">Hazırda aktiv zəng yoxdur.</div>';
+ const peer=c=>{const o=c.bridge&&S.channels.find(x=>x!==c&&x.bridge===c.bridge&&!x.chan.startsWith('Local/'));return o?chanWho(o):(c.exten?esc(c.exten):'–')};
+ return '<table><thead><tr><th>Tərəf</th><th>Kiminlə</th><th>Vəziyyət</th><th>Başlayandan</th><th></th></tr></thead><tbody>'+L.map(c=>`<tr><td>${chanWho(c)}</td><td>${peer(c)}</td><td>${({Up:'<span class="b ok">Danışır</span>',Ring:'<span class="b warn">Çalır</span>',Ringing:'<span class="b warn">Çalır</span>'})[c.state]||esc(c.state)}</td><td class="num">${dur(c.dur)}</td><td style="white-space:nowrap;text-align:right">${c.state==='Up'?`<button type="button" class="s" data-x="${esc(c.chan)}" title="Bu tərəfi başqa daxili nömrəyə keçir">Ötür</button> `:''}<button type="button" class="s dng" data-ch="${esc(c.chan)}">${hx===c.chan?'Əminsiniz?':'Bitir'}</button></td></tr>`).join('')+'</tbody></table>'}
+function callDlg(){dlg(`<h2>Zəng et</h2><div class="bd">
+  <label>Kimin telefonundan<select id="f-from">${extOpts()}</select></label>
+  <label>Hara<input id="f-to" inputmode="tel" maxlength="20" placeholder="məs. 0551234567 və ya 101"></label>
+  <div class="hint">Əvvəl seçilən əməkdaşın telefonu çalır. O, dəstəyi götürəndə nömrə yığılır.</div>
+  <div class="msg"></div></div><div class="ft"><span class="sp"></span><button id="f-x">Ləğv et</button><button class="p" id="f-ok">Zəng et</button></div>`);
+ $('#f-x').onclick=closeDlg;$('#f-ok').onclick=e=>run(e.target,()=>send('POST','/api/call',{from:$('#f-from').value,to:$('#f-to').value}))}
+function annDlg(){dlg(`<h2>Elan zəngi</h2><div class="bd">
+  <label>Nömrə<input id="f-to" inputmode="tel" maxlength="20" placeholder="məs. 0551234567"></label>
+  <label>Elanın mətni<textarea id="f-text" rows="5" maxlength="500" style="width:100%;resize:vertical;font:inherit;line-height:1.45;padding:10px 12px;border:1px solid var(--edge);border-radius:8px;background:transparent;color:inherit" placeholder="məs. Salam! Sabah saat 10-da iclas olacaq."></textarea></label>
+  <div class="hint">Mətn süni səslə oxunur və iki dəfə təkrarlanır. Səsin hazırlanması 10–20 saniyə çəkir, sonra zəng gedir. Dəstək götürülməsə, elan səslənmir; nəticə «Zənglər» səhifəsində görünür.</div>
+  <div class="msg"></div></div><div class="ft"><span class="sp"></span><button id="f-x">Ləğv et</button><button class="p" id="f-ok">Zəng et</button></div>`);
+ $('#f-x').onclick=closeDlg;$('#f-ok').onclick=e=>run(e.target,()=>send('POST','/api/announce',{to:$('#f-to').value,text:$('#f-text').value}))}
+function xferDlg(ch){dlg(`<h2>Zəngi ötür</h2><div class="bd">
+  <label>Hansı daxili nömrəyə<select id="f-ext">${extOpts()}</select></label>
+  <div class="hint">Seçdiyiniz tərəf bu nömrəyə keçir, o biri tərəf xətdən düşür.</div>
+  <div class="msg"></div></div><div class="ft"><span class="sp"></span><button id="f-x">Ləğv et</button><button class="p" id="f-ok">Ötür</button></div>`);
+ $('#f-x').onclick=closeDlg;$('#f-ok').onclick=e=>run(e.target,()=>send('POST','/api/transfer',{chan:ch,ext:$('#f-ext').value}))}
 function nav(){const bad=D?D.checks.filter(c=>c.state==='bad').length:0;
  $('#nav').innerHTML=Object.entries(PAGES).map(([k,p])=>`<a href="#${k}" class="${k===cur?'on':''}">${svg(p.icon)}<span class="l">${p.title}</span>${k==='diag'&&bad?`<span class="n">${bad}</span>`:''}</a>`).join('')}
 function go(){const k=location.hash.slice(1);cur=PAGES[k]?k:'dash';const p=PAGES[cur];
