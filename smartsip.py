@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.10.3'
+VERSION = '0.10.4'
 
 
 def env(name, default=None):
@@ -289,6 +289,20 @@ def status():
         return {'regs': regs, 'phones': phones, 'channels': chans,
                 'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION, 'managed': managed(), 'routing': routing_managed()}
     return cached('status', 3, read)
+
+
+def call_hangup(d):
+    """Paneldən canlı zəngi bitirir. Kanal adı yalnız hazırda mövcud olan kanallardan biri ola bilər."""
+    chan = str(d.get('chan') or '')
+    live = [l.split('!')[0] for l in cli('core show channels concise').splitlines() if l.count('!') >= 11]
+    if not re.fullmatch(r'[\w/@.:;+\-]{1,120}', chan) or chan not in live:
+        raise UserError('Bu zəng artıq bitib.')
+    cli('channel request hangup ' + chan)
+    with closing(db()) as c, c:
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'hangup', '', 'zəng paneldən bitirildi'))
+    with _lock:
+        _cache.pop('status', None)
+    return {'ok': True}
 
 
 # ---------------------------------------------------------------- sistem
@@ -1698,6 +1712,7 @@ def adopt_routing(dry_run):
 
 
 WRITE_ROUTES = [
+    ('POST', r'/api/hangup', lambda m, d: call_hangup(d)),
     ('POST', r'/api/extensions', lambda m, d: ext_create(d)),
     ('PUT', r'/api/names', lambda m, d: names_save(d)),
     ('PUT', r'/api/extensions/(\d+)', lambda m, d: ext_update(m.group(1), d)),
@@ -2109,7 +2124,7 @@ const PAGES={
   <div class="card"><h2>Günlük hesabat <span class="sp"></span><select id="rp-n"><option value="7">7 gün</option><option value="14" selected>14 gün</option><option value="30">30 gün</option><option value="90">90 gün</option></select></h2>
    <div class="hint" id="rp-note"></div><div class="scroll"><table id="rp"></table></div></div>
   <div class="card"><h2>Son zənglər <span class="sp"></span><a href="#calls">Hamısı</a></h2><div class="scroll"><table id="recent"></table></div></div>`,
-  enter(){this.calls();this.today();this.report();this.dids();$('#rp-n').onchange=()=>this.report()},
+  enter(){this.calls();this.today();this.report();this.dids();$('#rp-n').onchange=()=>this.report();$('#chans').onclick=async e=>{const b=e.target.closest('button[data-ch]');if(!b)return;const ch=b.dataset.ch;if(hx!==ch){hx=ch;$('#chans').innerHTML=chanTable();return}hx='';b.disabled=true;try{await send('POST','/api/hangup',{chan:ch})}catch(x){}loadStatus()}},
   async dids(){try{const r=await get('/api/routes');if(cur!=='dash'||!r.managed)return;
    const n=e=>{if(r.ai&&e===r.ai)return 'AI köməkçi ('+esc(e)+')';const x=r.exts.find(a=>a.ext===e);return esc(e)+(x&&x.name?' — '+esc(x.name):'')};
    const out=r.outbound.map(o=>{const p=o.pattern.replace(/^_/,''),pre=p.replace(/[XZN.!].*$/,''),k=(p.match(/[XZN]/g)||[]).length;return esc(pre)+' + '+k+' rəqəm'});
@@ -2261,7 +2276,8 @@ const PAGES={
  }
 };
 function check(c){return `<div class="chk"><span class="d ${c.state}"></span><div><div class="t">${esc(c.title)}</div><div>${esc(c.detail)}</div>${c.hint?`<div class="h">${esc(c.hint)}</div>`:''}</div></div>`}
-function chanTable(){return S.channels.length?'<table><thead><tr><th>Kanal</th><th>Zəng edən</th><th>Nömrə</th><th>Vəziyyət</th><th>Müddət</th></tr></thead><tbody>'+S.channels.map(c=>`<tr><td>${esc(c.chan)}</td><td>${esc(c.cid)}</td><td>${esc(c.exten)}</td><td>${esc(c.state)}</td><td class="num">${dur(c.dur)}</td></tr>`).join('')+'</tbody></table>':'<div class="empty">Hazırda aktiv zəng yoxdur.</div>'}
+let hx='';
+function chanTable(){return S.channels.length?'<table><thead><tr><th>Kanal</th><th>Zəng edən</th><th>Nömrə</th><th>Vəziyyət</th><th>Müddət</th><th></th></tr></thead><tbody>'+S.channels.map(c=>`<tr><td>${esc(c.chan)}</td><td>${esc(c.cid)}</td><td>${esc(c.exten)}</td><td>${esc(c.state)}</td><td class="num">${dur(c.dur)}</td><td><button type="button" class="s dng" data-ch="${esc(c.chan)}">${hx===c.chan?'Əminsiniz?':'Bitir'}</button></td></tr>`).join('')+'</tbody></table>':'<div class="empty">Hazırda aktiv zəng yoxdur.</div>'}
 function nav(){const bad=D?D.checks.filter(c=>c.state==='bad').length:0;
  $('#nav').innerHTML=Object.entries(PAGES).map(([k,p])=>`<a href="#${k}" class="${k===cur?'on':''}">${svg(p.icon)}<span class="l">${p.title}</span>${k==='diag'&&bad?`<span class="n">${bad}</span>`:''}</a>`).join('')}
 function go(){const k=location.hash.slice(1);cur=PAGES[k]?k:'dash';const p=PAGES[cur];
