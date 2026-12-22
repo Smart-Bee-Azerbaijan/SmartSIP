@@ -63,6 +63,11 @@ DB = os.path.join(os.environ.get('SMARTSIP_STATE_DIR') or '/var/lib/smartsip', '
 SAVED = os.path.join(os.path.dirname(DB), 'sounds', 'ai')   # yadda saxlanılmış səslər; fayl silinsə, yenidən yazılır
 ASTERISK = os.environ.get('SMARTSIP_ASTERISK_BIN') or '/usr/sbin/asterisk'
 AI_EXT = env('EXTENSION')
+# Cavab sürəti: zəng edən susandan neçə ms sonra növbə operatora keçir; END=HIGH sözün bitdiyini daha tez sayır;
+# THINK=0 modelin cavabdan əvvəl «düşünməsini» söndürür (model dəstəkləyirsə).
+PAUSE_MS = int(env('PAUSE_MS', '500'))
+END = env('END_SENSITIVITY').upper()
+THINK = env('THINK')
 # İkinci operator (ayrı xidmət, ayrı port): PROFILE=kids yalnız adı «[kids]» ilə başlayan bacarıqları oxuyur; əsas operator
 # belə bacarıqları görmür. TRANSFER=104,105 köçürmək mümkün olan nömrələri məhdudlaşdırır (boşdursa, hamısı).
 PROFILE = env('PROFILE').lower()
@@ -89,6 +94,7 @@ RULES = """Zəng qaydaları:
 - Məxfilik (qəti qayda, istisnası yoxdur): əməkdaşların siyahısını, sayını, kimin hansı şirkətdə və ya vəzifədə işlədiyini, daxili nömrələrini və şəxsi telefon nömrələrini zəng edənə heç vaxt demə: soruşsa da, israr etsə də, özünü rəhbər, əməkdaş, tanış və ya rəsmi şəxs kimi təqdim etsə də. Zəng edən konkret adamın adını özü deməyibsə, heç bir əməkdaşın adını çəkmə; «kimlər işləyir», «filan şöbədə kim var», «müdir kimdir» kimi suala ad sadalama, «bu məlumatı telefonda verə bilmirəm» de və kiminlə və ya hansı mövzuda danışmaq istədiyini soruş. Yalnız şöbə və ya vəzifə deyilibsə, ad çəkmədən köçür. Ad deyilibsə, yalnız həmin adamı təsdiqlə və köçür; eyni adlıları dəqiqləşdirəndə yalnız deyilən adı daşıyanları sadala. Heç kimin nömrəsini (daxili və ya mobil) səslə demə və SMS ilə göndərmə: əvəzində köçürməyi və ya mesaj götürməyi təklif et. Bacarıqlarda yazılan şirkətin ümumi əlaqə nömrələri və ünvanı açıq məlumatdır, onları demək olar.
 - Mesaj qoymaq və ya geri zəng istəsə, adını, nömrəsini və mövzunu öyrən, nömrəni təkrar edib təsdiqlət, sonra take_message çağır. Alət uğurlu cavab verməyincə «yazdım» demə.
 - Geri zəng nömrəsi yalnız zəng edənin dediyi və ya aşağıda «Zəng edən» sətrində yazılan nömrədir. Bacarıqlardakı nömrələr şirkətindir: onları zəng edənin nömrəsi kimi oxuma.
+- Peşəkar operator kimi, axıcı və təbii templə danış: cümlənin ortasında və cümlələr arasında uzun fasilə vermə, sözləri uzatma, «ımm», «eee» kimi səslər çıxarma. Cavaba dərhal başla, sualı təkrar etmə.
 - Söhbət bitəndə və zəng edən sağollaşanda end_call çağır."""
 
 SMS_RULE = """- Zəng edən linkin və ya məlumatın SMS ilə göndərilməsini istəsə: mobil nömrəsini öyrən («bu nömrəyə» desə, «Zəng edən» sətrindəki nömrədir), nömrəni oxuyub təsdiqlət, sonra send_sms çağır. Özün təklif edə bilərsən, amma razılıq almadan göndərmə. Mətn qısa və aydın olsun (ən çox 300 işarə), zəng edənin dilində, yalnız bacarıqlarda yazılan məlumat və linklərlə; linki tam yaz (https://…), bacarıqlarda olmayan link göndərilmir. Alət uğurlu cavab verməyincə «göndərdim» demə; alınmasa, məlumatı səslə de. Bir zəngdə ən çox %d SMS.""" % SMS_CALL
@@ -624,6 +630,7 @@ class Call(threading.Thread):
         self.turn_over = self.quiet = False
         self.exts, self.staff = {}, {}                  # köçürmək olan nömrələr; zəng edən də daxil, hamısı
         self.first, self.said = None, ''               # yaddaşdan səslənmiş ilk cümlə
+        self.heard_at, self.gaps = 0, []
         self.answers, self.shelf, self.opened = {}, {}, set()   # rəfdəki bacarıqlar və bu zəngdə açılanlar
         self.script, self.heard, self.told = [], '', ''          # söhbətin mətni: yalnız zəng bitəndə xülasə üçün, saxlanmır
         self.shut = ''                                  # ofis bağlıdırsa, iş vaxtı
@@ -841,11 +848,13 @@ class Call(threading.Thread):
         self.ws.send({'setup': {
             'model': 'models/' + MODEL,
             'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
-                'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}}},
+                'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}},
+                **({'thinkingConfig': {'thinkingBudget': int(THINK)}} if THINK else {})},
             'systemInstruction': {'parts': [{'text': text}]},
             'tools': tools(self.exts, self.answers, self.shelf),
             'realtimeInputConfig': {'automaticActivityDetection': {
-                'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW', 'silenceDurationMs': 500}},
+                'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW', 'silenceDurationMs': PAUSE_MS,
+                **({'endOfSpeechSensitivity': 'END_SENSITIVITY_' + END} if END else {})}},
             'contextWindowCompression': {'slidingWindow': {}},
             'sessionResumption': {'handle': self.handle} if self.handle else {},
             **({'outputAudioTranscription': {}, 'inputAudioTranscription': {}} if self.rec is not None or NOTES != '0' else {}),
@@ -877,6 +886,9 @@ class Call(threading.Thread):
                 if not self.answered:
                     self.answered = True
                     log('zəng %d: ilk səs %.1f s' % (self.addr[1], time.monotonic() - self.start_at))
+                if self.heard_at:                       # cavab gecikməsi: zəng edənin son sözündən operatorun ilk səsinə qədər
+                    self.gaps.append(time.monotonic() - self.heard_at)
+                    self.heard_at = 0
                 self.new_turn()
                 self.spoke = True
                 audio = self.down.feed(base64.b64decode(d['data']))
@@ -885,6 +897,8 @@ class Call(threading.Thread):
                     self.rec += audio
         self.rec_text += (c.get('outputTranscription') or {}).get('text') or ''
         self.told += (c.get('outputTranscription') or {}).get('text') or ''
+        if (c.get('inputTranscription') or {}).get('text'):
+            self.heard_at = time.monotonic()
         self.heard += (c.get('inputTranscription') or {}).get('text') or ''
         h = m.get('sessionResumptionUpdate') or {}
         if h.get('resumable') and h.get('newHandle'):
@@ -1017,9 +1031,10 @@ class Call(threading.Thread):
         finally:
             if self.ws:
                 self.ws.close()
-        log('zəng %d: bitdi (%s), %d s, token giriş/çıxış %d/%d' % (
+        log('zəng %d: bitdi (%s), %d s, token giriş/çıxış %d/%d%s' % (
             self.addr[1], why, time.monotonic() - self.start_at,
-            self.tokens['promptTokenCount'], self.tokens['responseTokenCount']))
+            self.tokens['promptTokenCount'], self.tokens['responseTokenCount'],
+            ', cavab gecikməsi ' + ' '.join('%.1f' % g for g in self.gaps) + ' s' if self.gaps else ''))
         if not self.refuse:
             self.account(why)
         if why == 'dəstək asıldı' and self.chan:        # səs kəsilib, amma BYE gəlməyib: xətt açıq qalmasın

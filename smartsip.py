@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.12.3'
+VERSION = '0.12.4'
 
 
 def env(name, default=None):
@@ -45,6 +45,8 @@ AI_ALL = ({AI_EXT} if AI_EXT else set()) | set(AI_EXTRA)
 AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
 # Salamlama yazısı (uzantısız yol): səslənəndə daxili nömrə yığmaq olar, yığılmasa AI cavab verir.
 AI_WELCOME = (env('AI_WELCOME') or '').strip()
+# Salam yazısından sonra daxili nömrənin yığılması neçə saniyə gözlənilir: uzun olsa, zəng edən boş sükut eşidir.
+AI_WELCOME_WAIT = max(1, min(int(env('AI_WELCOME_WAIT') or 2), 10))
 AI_RING = max(0, min(int(env('AI_RING') or 2), 10))     # cavabdan əvvəl zəng tonu, saniyə
 
 _lock = threading.Lock()
@@ -702,7 +704,7 @@ def render(rows):
         tone = [' same => n,Ringing()', ' same => n,Wait(%d)' % AI_RING] if AI_RING else []
         d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT] + tone + [' same => n,Answer()']
         if AI_WELCOME:
-            d += [' same => n,Read(SSEXT,%s,3,,1,4)' % AI_WELCOME,
+            d += [' same => n,Read(SSEXT,%s,3,,1,%d)' % (AI_WELCOME, AI_WELCOME_WAIT),
                   ' same => n,GotoIf($["${SSEXT}" = "" | "${SSEXT}" = "%s"]?ai)' % AI_EXT,
                   ' same => n,GotoIf(${DIALPLAN_EXISTS(%s,${SSEXT},1)}?%s,${SSEXT},1)' % (DIAL_CONTEXT, DIAL_CONTEXT)]
         # AI zəngi köçürmək istəyəndə SSNEXT-i yazır; əməkdaş cavab verməsə, zəng edən AI-a qayıdır (SSFAIL).
