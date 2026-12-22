@@ -828,6 +828,9 @@ class Call(threading.Thread):
         if self.unknown:
             text = ('Zəng edən mövcud olmayan daxili nömrə yığıb. Yalnız bu cümlələri olduğu kimi de və sus: «Salam. '
                     'Yığdığınız daxili nömrə mövcud deyil. Kiminlə danışmaq istəyirdiniz?»')
+        elif closed() and re.sub(r'\D', '', self.caller) not in staff_names():
+            text = ('Zəng qoşuldu, ofis bağlıdır. Yalnız bu cümlələri olduğu kimi de və sus: «Salam. Hazırda iş saatı deyil. '
+                    'Zəhmət olmasa, zənginizin səbəbini deyin, iş vaxtında sizinlə əlaqə saxlayacağıq.»')
         self.key = hashlib.sha256('\n'.join((MODEL, VOICE, PROMPT, text)).encode()).hexdigest()[:16]
         hit = saved(self.key)
         if hit:
