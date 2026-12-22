@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.10.1'
+VERSION = '0.10.2'
 
 
 def env(name, default=None):
@@ -1036,9 +1036,16 @@ def render_routing(c):
         dest = json.loads(r['dest'])
         for num in json.loads(r['numbers']):
             n_in += 1
-            i += ['exten => %s,1,NoOp(%s ${CALLERID(num)} -> %s)' % (num, MARK_IN, '+'.join(dest)),
-                  ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % dest[0]]
-            i += ring(dest, r['timeout']) + [' same => n,Hangup()', '']
+            i += ['exten => %s,1,NoOp(%s ${CALLERID(num)} -> %s)' % (num, MARK_IN, '+'.join(dest))]
+            if AI_EXT and dest[0] == AI_EXT:        # zəngi AI köməkçi qarşılayır; yazını və köçürməni onun dialplanı edir
+                i += [' same => n,Goto(%s,%s,1)' % (DIAL_CONTEXT, AI_EXT), '']
+                continue
+            people = [e for e in dest if not re.fullmatch(r'9\d{2}', e)]      # AI söndürülüb: ardınca yazılan nömrələr çalır
+            if not people:
+                i += [' same => n,Congestion(5)', ' same => n,Hangup()', '']
+                continue
+            i += [' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % people[0]]
+            i += ring(people, r['timeout']) + [' same => n,Hangup()', '']
     o, n_out = [GEN_HEAD], 0
     for r in c.execute('SELECT * FROM outbound_rules ORDER BY position, id').fetchall():
         n_out += 1
@@ -1367,7 +1374,9 @@ def inbound_save(rid, data):
 
     def mutate(c):
         known = {r['ext'] for r in c.execute('SELECT ext FROM extensions')}
-        bad = [e for e in dest if e not in known]
+        if AI_EXT and AI_EXT in dest[1:]:
+            raise UserError('AI köməkçinin nömrəsi (%s) yalnız birinci yazıla bilər: ardınca yazılan nömrələr AI söndürüləndə çalır.' % AI_EXT)
+        bad = [e for e in dest if e not in known and not (AI_EXT and e == AI_EXT)]
         if bad:
             raise UserError('Belə daxili nömrə yoxdur: ' + ', '.join(bad))
         for r in c.execute('SELECT id, numbers FROM inbound_routes').fetchall():
@@ -2049,7 +2058,7 @@ function inDlg(id){const x=id?R.inbound.find(r=>r.id===id):{numbers:[],dest:[],t
   <label>Çalacaq daxili nömrələr<input id="f-dest" value="${esc(x.dest.join(', '))}" placeholder="məs. 100 və ya 100, 101" list="f-exts"></label>
   <datalist id="f-exts">${R.exts.map(e=>`<option value="${esc(e.ext)}">${esc(e.name)}</option>`).join('')}</datalist>
   <label>Gözləmə müddəti (saniyə)<input id="f-to" type="number" min="5" max="300" value="${x.timeout}"></label>
-  <div class="hint">Provayder nömrəni müxtəlif formada göndərə bilər, ona görə hər iki yazılışı vergüllə əlavə edin. Bir neçə daxili nömrə yazsanız, hamısı eyni vaxtda çalacaq. Danışıq yazılır.</div>
+  <div class="hint">Provayder nömrəni müxtəlif formada göndərə bilər, ona görə hər iki yazılışı vergüllə əlavə edin. Bir neçə daxili nömrə yazsanız, hamısı eyni vaxtda çalacaq. Danışıq yazılır. Birinci AI köməkçinin nömrəsini yazsanız, zəngi o qarşılayır; ardınca yazdığınız nömrələr yalnız AI söndürüləndə çalır.</div>
   ${foot(id)}`);
  $('#f-x').onclick=closeDlg;const body=()=>({numbers:val('f-nums'),dest:val('f-dest'),timeout:val('f-to')});
  $('#f-ok').onclick=e=>run(e.target,()=>id?send('PUT','/api/inbound/'+id,body()):send('POST','/api/inbound',body()));
