@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.10.4'
+VERSION = '0.10.5'
 
 
 def env(name, default=None):
@@ -2234,7 +2234,7 @@ const PAGES={
    <div class="more" id="cm" hidden><button type="button" id="more">Daha çox göstər</button></div></div>`,
   enter(){this.off=0;$('#f').onsubmit=e=>{e.preventDefault();this.load(0)};$('#f').onchange=()=>this.load(0);
    $('#reset').onclick=()=>{$('#f').reset();this.load(0)};$('#more').onclick=()=>this.load(this.off);this.load(0)},
-  update(){},
+  update(){if(tick%2===0&&this.off<=100&&![...document.querySelectorAll('#ct audio')].some(a=>!a.paused))this.load(0)},
   async load(off){
    const p=new URLSearchParams(new FormData($('#f')));p.set('limit',100);p.set('offset',off);
    try{const d=await get('/api/cdr?'+p);if(cur!=='calls')return;
@@ -2277,7 +2277,7 @@ const PAGES={
 };
 function check(c){return `<div class="chk"><span class="d ${c.state}"></span><div><div class="t">${esc(c.title)}</div><div>${esc(c.detail)}</div>${c.hint?`<div class="h">${esc(c.hint)}</div>`:''}</div></div>`}
 let hx='';
-function chanTable(){return S.channels.length?'<table><thead><tr><th>Kanal</th><th>Zəng edən</th><th>Nömrə</th><th>Vəziyyət</th><th>Müddət</th><th></th></tr></thead><tbody>'+S.channels.map(c=>`<tr><td>${esc(c.chan)}</td><td>${esc(c.cid)}</td><td>${esc(c.exten)}</td><td>${esc(c.state)}</td><td class="num">${dur(c.dur)}</td><td><button type="button" class="s dng" data-ch="${esc(c.chan)}">${hx===c.chan?'Əminsiniz?':'Bitir'}</button></td></tr>`).join('')+'</tbody></table>':'<div class="empty">Hazırda aktiv zəng yoxdur.</div>'}
+function chanTable(){return S.channels.length?'<table><thead><tr><th>Kanal</th><th>Zəng edən</th><th>Nömrə</th><th>Vəziyyət</th><th>Başlayandan</th><th></th></tr></thead><tbody>'+S.channels.map(c=>`<tr><td>${esc(c.chan)}</td><td>${esc(c.cid)}</td><td>${esc(c.exten)}</td><td>${({Up:'Danışır',Ring:'Çalır',Ringing:'Çalır'})[c.state]||esc(c.state)}</td><td class="num">${dur(c.dur)}</td><td><button type="button" class="s dng" data-ch="${esc(c.chan)}">${hx===c.chan?'Əminsiniz?':'Bitir'}</button></td></tr>`).join('')+'</tbody></table>':'<div class="empty">Hazırda aktiv zəng yoxdur.</div>'}
 function nav(){const bad=D?D.checks.filter(c=>c.state==='bad').length:0;
  $('#nav').innerHTML=Object.entries(PAGES).map(([k,p])=>`<a href="#${k}" class="${k===cur?'on':''}">${svg(p.icon)}<span class="l">${p.title}</span>${k==='diag'&&bad?`<span class="n">${bad}</span>`:''}</a>`).join('')}
 function go(){const k=location.hash.slice(1);cur=PAGES[k]?k:'dash';const p=PAGES[cur];
