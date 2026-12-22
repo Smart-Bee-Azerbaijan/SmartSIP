@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.10.2'
+VERSION = '0.10.3'
 
 
 def env(name, default=None):
@@ -1345,7 +1345,7 @@ def routes_get():
     if not routing_managed():
         return {'managed': False, 'inbound': [], 'outbound': [], 'trunks': [], 'exts': []}
     with closing(db()) as c:
-        return {'managed': True,
+        return {'managed': True, 'ai': AI_EXT,
                 'inbound': [{'id': r['id'], 'numbers': json.loads(r['numbers']), 'dest': json.loads(r['dest']), 'timeout': r['timeout']}
                             for r in c.execute('SELECT * FROM inbound_routes ORDER BY id')],
                 'outbound': [{k: r[k] for k in ('id', 'name', 'pattern', 'strip', 'prepend', 'trunk', 'timeout')}
@@ -2101,6 +2101,7 @@ const PAGES={
    <div class="tile"><div class="k">Bu gün</div><div class="v" id="t-today">–</div><div class="s" id="t-today-s">&nbsp;</div></div>
    <div class="tile"><div class="k">Geri zəng gözləyir</div><div class="v" id="t-back">–</div><div class="s"><a href="#ai">mesajlara bax</a></div></div>
   </div>
+  <div class="card" id="dids-c" hidden><h2>Şəhər nömrələri <span class="sp"></span><a href="#route">Yönləndirmə</a></h2><div class="hint" id="dids-n"></div><div class="scroll"><table id="dids"></table></div></div>
   <div class="cols">
    <div class="card"><h2>Diqqət tələb edənlər <span class="sp"></span><a href="#diag">Diaqnostika</a></h2><div id="issues"><div class="empty">Yoxlanılır…</div></div></div>
    <div class="card"><h2>Aktiv zənglər</h2><div class="scroll" id="chans"></div></div>
@@ -2108,7 +2109,14 @@ const PAGES={
   <div class="card"><h2>Günlük hesabat <span class="sp"></span><select id="rp-n"><option value="7">7 gün</option><option value="14" selected>14 gün</option><option value="30">30 gün</option><option value="90">90 gün</option></select></h2>
    <div class="hint" id="rp-note"></div><div class="scroll"><table id="rp"></table></div></div>
   <div class="card"><h2>Son zənglər <span class="sp"></span><a href="#calls">Hamısı</a></h2><div class="scroll"><table id="recent"></table></div></div>`,
-  enter(){this.calls();this.today();this.report();$('#rp-n').onchange=()=>this.report()},
+  enter(){this.calls();this.today();this.report();this.dids();$('#rp-n').onchange=()=>this.report()},
+  async dids(){try{const r=await get('/api/routes');if(cur!=='dash'||!r.managed)return;
+   const n=e=>{if(r.ai&&e===r.ai)return 'AI köməkçi ('+esc(e)+')';const x=r.exts.find(a=>a.ext===e);return esc(e)+(x&&x.name?' — '+esc(x.name):'')};
+   const out=r.outbound.map(o=>{const p=o.pattern.replace(/^_/,''),pre=p.replace(/[XZN.!].*$/,''),k=(p.match(/[XZN]/g)||[]).length;return esc(pre)+' + '+k+' rəqəm'});
+   $('#dids-n').textContent=out.length?'Daxili telefondan şəhərə zəng: '+out.join(' və ya ')+'.':'';
+   $('#dids').innerHTML='<thead><tr><th>Şəhər nömrəsi</th><th>Gələn zəng hara düşür</th></tr></thead><tbody>'+(r.inbound.map(x=>{const ai=r.ai&&x.dest[0]===r.ai,rest=x.dest.slice(1).map(n).join(', ');
+    return `<tr><td class="num"><b>${esc(x.numbers.find(a=>a[0]==='+')||x.numbers[0])}</b></td><td>${ai?n(x.dest[0])+(rest?' <span class="hint">· AI söndürülsə: '+rest+'</span>':''):x.dest.map(n).join(', ')}</td></tr>`}).join('')||'<tr><td colspan="2" class="empty">Gələn zəng qaydası yoxdur.</td></tr>')+'</tbody>';
+   $('#dids-c').hidden=false}catch(e){}},
   async report(){try{const d=await get('/api/report?days='+$('#rp-n').value);if(cur!=='dash')return;
    $('#t-back').textContent=d.pending;
    const max=Math.max(1,...d.days.map(x=>x.calls)),usd=v=>v?'$'+v.toFixed(v<1?3:2):'–',azn=v=>v?(v*d.rate).toFixed(2)+' ₼':'–',k=v=>v?v>=1e6?(v/1e6).toFixed(2)+' mln':v>=1e3?Math.round(v/1e3)+' min':v:'–';
