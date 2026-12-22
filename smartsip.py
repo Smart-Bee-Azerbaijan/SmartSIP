@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.12.5'
+VERSION = '0.12.6'
 
 
 def env(name, default=None):
@@ -1173,6 +1173,8 @@ def render_routing(c):
         for num in json.loads(r['numbers']):
             n_in += 1
             i += ['exten => %s,1,NoOp(%s ${CALLERID(num)} -> %s)' % (num, MARK_IN, '+'.join(dest))]
+            # nömrə gizli gəlirsə, telefonda «Anonymous» əvəzinə zəngin hansı xəttə gəldiyi görünür
+            i += [' same => n,ExecIf($["${TOLOWER(${CALLERID(num)})}" = "anonymous" | "${CALLERID(num)}" = ""]?Set(CALLERID(name)=Xett %s))' % num[-2:]]
             if dest[0] in AI_ALL:                   # zəngi AI köməkçi qarşılayır; yazını və köçürməni onun dialplanı edir
                 i += [' same => n,Goto(%s,%s,1)' % (DIAL_CONTEXT, dest[0]), '']
                 continue
