@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.12.6'
+VERSION = '0.13.0'
 
 
 def env(name, default=None):
@@ -263,7 +263,7 @@ def weekly_loop():
 def status():
     def read():
         _, names, last = load_cdr()
-        own = ext_names()
+        own, firm = ext_names(), companies_get()
         regs = []
         for l in cli('pjsip show registrations').splitlines():
             m = re.match(r'\s*([^\s/<]+)/(sip:\S+)\s+(\S+)\s+(\w+)', l)
@@ -282,7 +282,7 @@ def status():
             if m:
                 ext = m.group(1).split('/')[0]
                 if ext.isdigit():
-                    phones.append({'ext': ext, 'name': own.get(ext) or names.get(ext, ''), 'managed': ext in own, 'state': m.group(2),
+                    phones.append({'ext': ext, 'name': own.get(ext) or names.get(ext, ''), 'managed': ext in own, 'company': firm['ext'].get(ext, ''), 'state': m.group(2),
                                    'calls': int(m.group(3)), 'contacts': contacts.get(ext, []),
                                    'last': last.get(ext, '')})
         chans = []
@@ -292,7 +292,7 @@ def status():
                 chans.append({'chan': p[0], 'exten': p[2], 'state': p[4], 'app': p[5], 'cid': p[7], 'bridge': p[12] if len(p) > 12 else '',
                               'dur': int(p[11]) if p[11].isdigit() else 0})
         return {'regs': regs, 'phones': phones, 'channels': chans,
-                'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION, 'managed': managed(), 'routing': routing_managed()}
+                'now': datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), 'version': VERSION, 'managed': managed(), 'routing': routing_managed(), 'companies': firm['names']}
     return cached('status', 3, read)
 
 
@@ -801,7 +801,7 @@ def ext_get(ext):
     addr = (system()['addresses'] or [''])[0]
     ip = re.search(r'(\d+\.\d+\.\d+\.\d+)', addr)
     opts = json.loads(r['endpoint_opts'])
-    return {'ext': r['ext'], 'name': r['name'], 'password': r['password'], 'user': r['auth_user'],
+    return {'ext': r['ext'], 'name': r['name'], 'company': r['company'], 'password': r['password'], 'user': r['auth_user'],
             'server': ip.group(1) if ip else socket.gethostname(), 'port': 5060,
             'webrtc': ['webrtc', 'yes'] in opts, 'created': r['created'], 'updated': r['updated']}
 
@@ -820,10 +820,12 @@ def ext_create(data):
         row = c.execute("SELECT value FROM settings WHERE key='default_profile'").fetchone()
         prof = json.loads(row[0]) if row else FALLBACK_PROFILE
         t = now_s()
-        c.execute('INSERT INTO extensions VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        c.execute('INSERT INTO extensions(ext, name, password, auth_user, auth_name, aor_name, endpoint_opts, auth_opts, aor_opts, created, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                   (ext, name, pw, ext, 'auth' + ext, ext, json.dumps(prof['endpoint']),
                    json.dumps(prof['auth']), json.dumps(prof['aor']), t, t))
     change('create', ext, mutate, name)
+    if data.get('company'):
+        company_set(ext, data['company'])
     return ext_get(ext)
 
 
@@ -831,12 +833,61 @@ def ext_update(ext, data):
     cur = ext_get(ext)
     name = clean_name(data['name']) if 'name' in data else cur['name']
     pw = clean_password(data['password']) if data.get('password') and data['password'] != cur['password'] else cur['password']
+    if 'company' in data and str(data['company'] or '').strip() != cur['company']:
+        company_set(ext, data['company'])       # Asterisk-ə aid deyil: yalnız bazada dəyişir
     what = [x for x, ch in (('ad', name != cur['name']), ('parol', pw != cur['password'])) if ch]
     if not what:
-        return cur
+        return ext_get(ext)
     change('update', ext, lambda c: c.execute('UPDATE extensions SET name=?, password=?, updated=? WHERE ext=?',
                                               (name, pw, now_s(), ext)), ', '.join(what))
     return ext_get(ext)
+
+
+def companies_get():
+    """{'names': [şirkətlər], 'ext': {nömrə: şirkət}} — nömrələrin şirkət qrupları (yalnız paneldə görünür)."""
+    if not managed():
+        return {'names': [], 'ext': {}}
+    with closing(db()) as c:
+        return {'names': [r[0] for r in c.execute('SELECT name FROM companies ORDER BY position, name')],
+                'ext': {r['ext']: r['company'] for r in c.execute("SELECT ext, company FROM extensions WHERE company != ''")}}
+
+
+def company_set(ext, company):
+    company = str(company or '').strip()
+    with closing(db()) as c:
+        if company and not c.execute('SELECT 1 FROM companies WHERE name=?', (company,)).fetchone():
+            raise UserError('«%s» adlı şirkət yoxdur.' % company)
+        c.execute('UPDATE extensions SET company=?, updated=? WHERE ext=?', (company, now_s(), ext))
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'update', ext, 'şirkət: ' + (company or '—')))
+        c.commit()
+    _cache.pop('status', None)
+
+
+def company_create(d):
+    name = clean_name(d.get('name'))
+    if not name:
+        raise UserError('Şirkətin adını yazın.')
+    with closing(db()) as c:
+        if c.execute('SELECT 1 FROM companies WHERE name=? COLLATE NOCASE', (name,)).fetchone():
+            raise UserError('«%s» artıq var.' % name)
+        c.execute('INSERT INTO companies VALUES(?, (SELECT COALESCE(MAX(position), 0) + 1 FROM companies), ?)', (name, now_s()))
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'company-create', '', name))
+        c.commit()
+    _cache.pop('status', None)
+    return companies_get()
+
+
+def company_delete(d):
+    name = str(d.get('name') or '').strip()
+    with closing(db()) as c:
+        if not c.execute('SELECT 1 FROM companies WHERE name=?', (name,)).fetchone():
+            raise UserError('Şirkət tapılmadı.')
+        c.execute("UPDATE extensions SET company='' WHERE company=?", (name,))
+        c.execute('DELETE FROM companies WHERE name=?', (name,))
+        c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'company-delete', '', name))
+        c.commit()
+    _cache.pop('status', None)
+    return companies_get()
 
 
 def names_get():
@@ -1052,7 +1103,7 @@ def adopt(dry_run):
         t = now_s()
         c.execute('BEGIN')
         for r in rows:
-            c.execute('INSERT INTO extensions VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+            c.execute('INSERT INTO extensions(ext, name, password, auth_user, auth_name, aor_name, endpoint_opts, auth_opts, aor_opts, created, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                       (r['ext'], r['name'], r['password'], r['auth_user'], r['auth_name'], r['aor_name'],
                        r['endpoint_opts'], r['auth_opts'], r['aor_opts'], t, t))
         c.execute("INSERT OR REPLACE INTO settings VALUES('default_profile', ?)", (json.dumps(profile),))
@@ -1848,6 +1899,8 @@ WRITE_ROUTES = [
     ('POST', r'/api/transfer', lambda m, d: call_transfer(d)),
     ('POST', r'/api/extensions', lambda m, d: ext_create(d)),
     ('PUT', r'/api/names', lambda m, d: names_save(d)),
+    ('POST', r'/api/companies', lambda m, d: company_create(d)),
+    ('POST', r'/api/companies/delete', lambda m, d: company_delete(d)),
     ('PUT', r'/api/extensions/(\d+)', lambda m, d: ext_update(m.group(1), d)),
     ('DELETE', r'/api/extensions/(\d+)', lambda m, d: ext_delete(m.group(1))),
     ('POST', r'/api/trunks', lambda m, d: trunk_create(d)),
@@ -2164,21 +2217,31 @@ async function run(btn,fn){const m=$('#modal .msg');m.textContent='';const bs=[.
 function extNew(){dlg(`<h2>Yeni daxili nömrə</h2><div class="bd">
   <label>Nömrə<input id="f-ext" inputmode="numeric" maxlength="5" placeholder="məs. 206"></label>
   <label>Ad<input id="f-name" maxlength="40" placeholder="məs. Qəbul otağı"></label>
+  ${(S&&S.companies||[]).length?`<label>Şirkət<select id="f-co"><option value="">—</option>${S.companies.map(c=>`<option>${esc(c)}</option>`).join('')}</select></label>`:''}
   <label>Parol<div class="row"><input id="f-pw" value="${genPw()}" autocomplete="off" spellcheck="false"><button type="button" id="f-gen">Yenisi</button></div></label>
   <div class="msg"></div></div><div class="ft"><span class="sp"></span><button id="f-x">Ləğv et</button><button class="p" id="f-ok">Yarat</button></div>`);
  $('#f-gen').onclick=()=>$('#f-pw').value=genPw();$('#f-x').onclick=closeDlg;
- $('#f-ok').onclick=e=>run(e.target,()=>send('POST','/api/extensions',{ext:$('#f-ext').value.trim(),name:$('#f-name').value,password:$('#f-pw').value}))}
+ $('#f-ok').onclick=e=>run(e.target,()=>send('POST','/api/extensions',{ext:$('#f-ext').value.trim(),name:$('#f-name').value,password:$('#f-pw').value,company:$('#f-co')?$('#f-co').value:''}))}
 async function extEdit(ext){let x;try{x=await get('/api/extensions/'+ext)}catch(e){return}
  dlg(`<h2>Daxili nömrə ${esc(x.ext)}</h2><div class="bd">
   <label>Ad<input id="f-name" maxlength="40" value="${esc(x.name)}" placeholder="${esc(x.name?'':((S&&S.phones.find(p=>p.ext===ext))||{}).name||'')}"></label>
+  ${(S&&S.companies||[]).length?`<label>Şirkət<select id="f-co"><option value="">—</option>${S.companies.map(c=>`<option${c===(x.company||'')?' selected':''}>${esc(c)}</option>`).join('')}</select></label>`:''}
   <label>Parol<div class="row"><input id="f-pw" type="password" value="${esc(x.password)}" autocomplete="off" spellcheck="false"><button type="button" id="f-show">Göstər</button><button type="button" id="f-gen">Yenisi</button></div></label>
   <div class="inf"><b>Telefonu qoşmaq üçün</b><br>Server: <code>${esc(x.server)}</code> &nbsp; Port: <code>${x.port}</code><br>İstifadəçi adı: <code>${esc(x.user)}</code> &nbsp; Parol: yuxarıdakı${x.webrtc?'<br>Bu nömrə brauzer (WebRTC) üçün qurulub.':''}</div>
   <div class="m" style="font-size:12.5px">Parol dəyişəndə telefonda da yenisini yazmaq lazımdır. Son dəyişiklik: ${esc(x.updated)}</div>
   <div class="msg"></div></div><div class="ft"><button class="dng" id="f-del">Sil</button><span class="sp"></span><button id="f-x">Bağla</button><button class="p" id="f-ok">Yadda saxla</button></div>`);
  const pw=$('#f-pw');$('#f-show').onclick=e=>{pw.type=pw.type==='password'?'text':'password';e.target.textContent=pw.type==='password'?'Göstər':'Gizlət'};
  $('#f-gen').onclick=()=>{pw.value=genPw();pw.type='text';$('#f-show').textContent='Gizlət'};$('#f-x').onclick=closeDlg;
- $('#f-ok').onclick=e=>run(e.target,()=>send('PUT','/api/extensions/'+ext,{name:$('#f-name').value,password:pw.value}));
+ $('#f-ok').onclick=e=>run(e.target,()=>send('PUT','/api/extensions/'+ext,{name:$('#f-name').value,password:pw.value,...($('#f-co')?{company:$('#f-co').value}:{})}));
  $('#f-del').onclick=e=>{if(e.target.dataset.sure)return run(e.target,()=>send('DELETE','/api/extensions/'+ext));e.target.dataset.sure=1;e.target.textContent='Bəli, '+ext+' silinsin';e.target.className='dng p';e.target.style.background='var(--bad)'}}
+function coDlg(){const draw=()=>{const cs=S.companies||[];dlg(`<h2>Şirkətlər</h2><div class="bd">
+  <div id="co-l">${cs.map(c=>`<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)"><span><b>${esc(c)}</b> <small class="m">${S.phones.filter(p=>p.company===c).length} nömrə</small></span><button class="s dng" data-co="${esc(c)}">Sil</button></div>`).join('')||'<div class="m">Hələ şirkət yoxdur.</div>'}</div>
+  <label style="margin-top:12px">Yeni şirkət<div class="row"><input id="co-n" maxlength="40" placeholder="məs. Satış MMC"><button type="button" class="p" id="co-add">Əlavə et</button></div></label>
+  <div class="m" style="font-size:12.5px">Şirkət silinəndə nömrələr silinmir, sadəcə şirkətsiz qalır.</div>
+  <div class="msg"></div></div><div class="ft"><span class="sp"></span><button id="f-x">Bağla</button></div>`);
+  $('#f-x').onclick=closeDlg;const go=async(url,name)=>{try{const r=await send('POST',url,{name});S.companies=r.names;S.phones.forEach(p=>p.company=r.ext[p.ext]||'');draw();PAGES.ext.update()}catch(e){$('#modal .msg').textContent=e.message}};
+  $('#co-add').onclick=()=>go('/api/companies',$('#co-n').value);$('#co-n').onkeydown=e=>{if(e.key==='Enter')$('#co-add').click()};
+  $('#co-l').onclick=e=>{const b=e.target.closest('button[data-co]');if(!b)return;if(b.dataset.sure)return go('/api/companies/delete',b.dataset.co);b.dataset.sure=1;b.textContent='Bəli, sil'}};draw()}
 addEventListener('keydown',e=>{if(e.key==='Escape')closeDlg()});
 const val=id=>$('#'+id).value.trim();
 function delBtn(label,fn){const b=$('#f-del');if(!b)return;b.onclick=()=>{if(b.dataset.sure)return run(b,fn);b.dataset.sure=1;b.textContent='Bəli, '+label+' silinsin';b.className='dng p';b.style.background='var(--bad)'}}
@@ -2294,7 +2357,8 @@ const PAGES={
   <div class="card"><div class="note" id="xnote" hidden>Nömrələrin idarəsi hələ aktiv deyil. Mövcud nömrələri SmartSIP-ə keçirmək üçün serverdə bir dəfə icra edin: <code>sudo python3 /opt/smartsip/smartsip.py adopt</code> (əvvəlcə nə dəyişəcəyini görmək üçün sonuna <code>--dry-run</code> əlavə edin).</div>
    <div class="bar"><input id="xq" placeholder="Nömrə və ya ad" size="22">
    <select id="xs"><option value="">Hamısı</option><option value="on">Yalnız qoşulu</option><option value="off">Yalnız oflayn</option></select>
-   <span class="sp" style="flex:1"></span><small class="m" id="xn"></small><small id="xm" style="color:var(--bad)"></small><button id="xcan" hidden>Ləğv et</button><button id="xed" hidden>Adları redaktə et</button><button class="p" id="xadd" hidden>+ Yeni nömrə</button></div>
+   <select id="xc" aria-label="Şirkət"></select>
+   <span class="sp" style="flex:1"></span><small class="m" id="xn"></small><small id="xm" style="color:var(--bad)"></small><button id="xcan" hidden>Ləğv et</button><button id="xco" hidden>Şirkətlər</button><button id="xed" hidden>Adları redaktə et</button><button class="p" id="xadd" hidden>+ Yeni nömrə</button></div>
    <div class="scroll"><table id="xt"></table></div></div>`,
   async edit(){let N;try{N=await get('/api/names')}catch(e){$('#xm').textContent='Adlar yüklənmədi: '+e.message;return}
    if(cur!=='ext')return;$('#xq').value='';$('#xs').value='';this.ed=false;this.update();this.ed=true;this.bar();
@@ -2304,12 +2368,13 @@ const PAGES={
   async save(){const b=$('#xed'),names={};document.querySelectorAll('#xt input[data-n]').forEach(i=>names[i.dataset.n]=i.value);b.disabled=true;b.textContent='Tətbiq olunur…';$('#xm').textContent='';
    try{await send('PUT','/api/names',{names});if(cur!=='ext')return;this.stop();loadStatus()}catch(e){if(cur==='ext'){$('#xm').textContent=e.message;b.textContent='Yadda saxla'}}b.disabled=false},
   stop(){this.ed=false;this.bar();this.update()},
-  enter(){this.ed=false;$('#xed').onclick=()=>this.ed?this.save():this.edit();$('#xcan').onclick=()=>this.stop();$('#xt').onkeydown=e=>{if(!this.ed||e.target.tagName!=='INPUT')return;if(e.key==='Enter'){const a=[...document.querySelectorAll('#xt input')],n=a[a.indexOf(e.target)+1];n?n.focus():$('#xed').focus()}else if(e.key==='Escape')this.stop()};$('#xq').oninput=$('#xs').onchange=()=>this.update();$('#xadd').onclick=extNew;$('#xt').onclick=e=>{const b=e.target.closest('button[data-ext]');if(b)extEdit(b.dataset.ext)}},
+  enter(){this.ed=false;$('#xed').onclick=()=>this.ed?this.save():this.edit();$('#xcan').onclick=()=>this.stop();$('#xt').onkeydown=e=>{if(!this.ed||e.target.tagName!=='INPUT')return;if(e.key==='Enter'){const a=[...document.querySelectorAll('#xt input')],n=a[a.indexOf(e.target)+1];n?n.focus():$('#xed').focus()}else if(e.key==='Escape')this.stop()};$('#xq').oninput=$('#xs').onchange=$('#xc').onchange=()=>this.update();$('#xadd').onclick=extNew;$('#xco').onclick=coDlg;$('#xt').onclick=e=>{const b=e.target.closest('button[data-ext]');if(b)extEdit(b.dataset.ext)}},
   update(){
-   if(!S||this.ed)return;$('#xed').hidden=!S.managed;const q=$('#xq').value.trim().toLowerCase(),f=$('#xs').value;
-   const rows=S.phones.filter(p=>(!q||(p.ext+' '+p.name).toLowerCase().includes(q))&&(!f||(f==='on')===(p.state!=='Unavailable')));
+   if(!S||this.ed)return;$('#xed').hidden=$('#xco').hidden=!S.managed;const q=$('#xq').value.trim().toLowerCase(),f=$('#xs').value,cs=S.companies||[];
+   const xc=$('#xc'),key=cs.join('|');if(xc.dataset.k!==key){const v=xc.value;xc.innerHTML='<option value="">Bütün şirkətlər</option>'+cs.map(c=>`<option>${esc(c)}</option>`).join('')+'<option value="-">Şirkətsiz</option>';xc.value=cs.includes(v)||v==='-'?v:'';xc.dataset.k=key}xc.hidden=!cs.length;const co=xc.value;
+   const rows=S.phones.filter(p=>(!q||(p.ext+' '+p.name+' '+(p.company||'')).toLowerCase().includes(q))&&(!f||(f==='on')===(p.state!=='Unavailable'))&&(!co||(co==='-'?!p.company:p.company===co)));
    $('#xn').textContent=rows.length+' nömrə';$('#xnote').hidden=S.managed;$('#xadd').hidden=!S.managed;
-   put('#xt','<thead><tr><th>Nömrə</th><th>Ad</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th><th></th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td><td>${p.managed?`<button class="s" data-ext="${esc(p.ext)}">Ayarlar</button>`:''}</td></tr>`).join('')||'<tr><td colspan="7" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>')}
+   put('#xt','<thead><tr><th>Nömrə</th><th>Ad</th><th>Şirkət</th><th>Vəziyyət</th><th>Cihaz</th><th>Gecikmə</th><th>Son zəng</th><th></th></tr></thead><tbody>'+(rows.map(p=>`<tr><td><b>${esc(p.ext)}</b></td><td>${esc(p.name)||'<span class="m">—</span>'}</td><td>${p.company?`<span class="b info">${esc(p.company)}</span>`:'<span class="m">—</span>'}</td><td>${badge(EP,p.state)}</td><td class="num">${p.contacts.map(c=>esc(c.ip)).join(', ')||'<span class="m">—</span>'}</td><td class="num">${p.contacts.map(c=>c.rtt&&c.rtt!=='nan'?Math.round(+c.rtt)+' ms':'').filter(Boolean).join(', ')||'<span class="m">—</span>'}</td><td class="num">${esc(p.last)||'<span class="m">heç vaxt</span>'}</td><td>${p.managed?`<button class="s" data-ext="${esc(p.ext)}">Ayarlar</button>`:''}</td></tr>`).join('')||'<tr><td colspan="8" class="empty">Uyğun nömrə yoxdur.</td></tr>')+'</tbody>')}
  },
  trunk:{title:'Xarici xətlər',icon:'link',html:`
   <div class="card" id="tk-off" hidden><div class="note" style="border:0">${OFFNOTE}</div></div>
