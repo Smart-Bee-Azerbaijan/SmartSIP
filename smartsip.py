@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.12.2'
+VERSION = '0.12.3'
 
 
 def env(name, default=None):
@@ -657,6 +657,20 @@ def ring_contexts():
             ' same => n,Dial(${SSNEW},60)', ' same => n(end),Hangup()', '']
 
 
+def ai_open():
+    """0,1 saniyəlik sükut faylı (uzantısız yol). Dial onu körpüyə səsləndirir: körpü zəngi ilk səs paketindən tanıyır,
+    mobil şəbəkə isə zəng edən susanda paket göndərmir — bu olmasa, operator zəng edən danışana qədər susur."""
+    path = os.path.join(STATE, 'sounds', 'open')
+    try:
+        if not os.path.exists(path + '.sln'):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + '.sln', 'wb') as f:
+                f.write(bytes(1600))
+    except OSError:
+        pass
+    return path
+
+
 def out_context():
     try:
         with closing(db()) as c:
@@ -694,16 +708,14 @@ def render(rows):
         # AI zəngi köçürmək istəyəndə SSNEXT-i yazır; əməkdaş cavab verməsə, zəng edən AI-a qayıdır (SSFAIL).
         def talk(port):
             return ([' same => n(ai),MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
-                     ' same => n(ask),Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,gL(%d))' % (port, (AI_MAX_SECONDS + 15) * 1000),
+                     ' same => n(ask),Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,gA(%s)L(%d))' % (port, ai_open(), (AI_MAX_SECONDS + 15) * 1000),
                      ' same => n,GotoIf($["${SSNEXT}" = ""]?end)', ' same => n,Set(SSTO=${SSNEXT})', ' same => n,Set(SSNEXT=)']
                     + ring(['${SSTO}'], 25)
                     + [' same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?end)',
                        ' same => n,Set(SSFAIL=${SSTO})', ' same => n,Goto(ask)', ' same => n(end),Hangup()'])
         d += talk(AI_PORT)
         for e, port in sorted(AI_EXTRA.items()):        # əlavə operator: öz körpüsü, salam səsi yoxdur
-            # Qısa sükut: bəzi operatorlar bizdən ilk səs paketi getməyincə zəng edənin səsini göndərmir, körpü isə səs gəlməyincə başlamır.
-            d += (['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % e] + tone
-                  + [' same => n,Answer()', ' same => n,Playback(silence/1)'] + talk(port))
+            d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % e] + tone + [' same => n,Answer()'] + talk(port)
         # Heç bir qaydaya uyğun gəlməyən nömrə: AI salamlayır və nömrənin təyin edilmədiyini deyir.
         for pat in ('_X', '_X.'):
             d += ['exten => %s,1,NoOp(SmartSIP unknown: ${CALLERID(num)} -> ${EXTEN})' % pat] + tone + [' same => n,Answer()',
