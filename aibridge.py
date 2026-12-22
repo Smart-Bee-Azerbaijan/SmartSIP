@@ -997,8 +997,16 @@ class Call(threading.Thread):
                 tick += TICK
         return 'dəstək asıldı'
 
+    def watch(self):
+        """Zəng edən susanda bəzi operatorlar səs paketi göndərmir: paket gəlməsə də, kanal Asterisk-də durursa, zəng davam edir."""
+        while self.is_alive():
+            time.sleep(2)
+            if self.chan and time.monotonic() - self.last > 2 and self.chan in asterisk('core show channels concise'):
+                self.last = time.monotonic()
+
     def run(self):
         log('zəng %d: başladı%s' % (self.addr[1], ' (limit dolub)' if self.refuse else ''))
+        threading.Thread(target=self.watch, daemon=True).start()
         why = 'limit dolub'
         try:
             if not self.refuse:
