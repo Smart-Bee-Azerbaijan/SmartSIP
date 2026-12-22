@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.13.0'
+VERSION = '0.13.1'
 
 
 def env(name, default=None):
@@ -43,6 +43,9 @@ AI_PORT = int(env('AI_PORT') or 9092)
 AI_EXTRA = {e: int(p) for e, p in re.findall(r'(9\d{2}):(\d{4,5})', env('AI_EXTRA') or '') if AI_EXT and e != AI_EXT}
 AI_ALL = ({AI_EXT} if AI_EXT else set()) | set(AI_EXTRA)
 AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
+# İş vaxtı («1-5 10:00-18:00») və qeyri-iş günləri («01.01, 09.03.2027»): bu vaxtdan kənar şəhər zəngini əməkdaş əvəzinə AI qarşılayır.
+AI_HOURS = re.fullmatch(r'\s*([1-7])\s*-\s*([1-7])\s+(\d{1,2}):?(\d{2})?\s*-\s*(\d{1,2}):?(\d{2})?\s*', env('AI_HOURS') or '')
+AI_HOLIDAYS = sorted(set(re.findall(r'\d{2}\.\d{2}(?:\.\d{4})?', env('AI_HOLIDAYS') or '')))
 # Salamlama yazısı (uzantısız yol): səslənəndə daxili nömrə yığmaq olar, yığılmasa AI cavab verir.
 AI_WELCOME = (env('AI_WELCOME') or '').strip()
 # Salam yazısından sonra daxili nömrənin yığılması neçə saniyə gözlənilir: uzun olsa, zəng edən boş sükut eşidir.
@@ -1213,6 +1216,22 @@ def trunk_from_sections(name, secs):
     return t if norm(trunk_sections(t)) == norm((s['type'], s['opts']) for s in secs) else None
 
 
+def after_hours():
+    """Əməkdaşa gedən şəhər zəngi: iş vaxtından kənar və qeyri-iş günü AI köməkçiyə keçir (o, mesaj götürür)."""
+    if not AI_EXT or not AI_HOURS:
+        return []
+    d1, d2, h1, m1, h2, m2 = (int(x or 0) for x in AI_HOURS.groups())
+    week, mon = 'mon tue wed thu fri sat sun'.split(), 'jan feb mar apr may jun jul aug sep oct nov dec'.split()
+    out = []
+    for h in AI_HOLIDAYS:
+        if len(h) == 5:
+            out += [' same => n,GotoIfTime(*,*,%d,%s?shut)' % (int(h[:2]), mon[int(h[3:5]) - 1])] if 1 <= int(h[3:5]) <= 12 else []
+        else:
+            out += [' same => n,GotoIf($["${STRFTIME(${EPOCH},,%%d.%%m.%%Y)}" = "%s"]?shut)' % h]
+    return out + [' same => n,GotoIfTime(%02d:%02d-%02d:%02d,%s-%s,*,*?open)' % (h1, m1, h2 - (m2 == 0), (m2 - 1) % 60, week[d1 - 1], week[d2 - 1]),
+                  ' same => n(shut),Goto(%s,%s,1)' % (DIAL_CONTEXT, AI_EXT)]
+
+
 def render_routing(c):
     p = [GEN_HEAD]
     for t in c.execute('SELECT * FROM trunks ORDER BY name').fetchall():
@@ -1233,7 +1252,8 @@ def render_routing(c):
             if not people:
                 i += [' same => n,Congestion(5)', ' same => n,Hangup()', '']
                 continue
-            i += [' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % people[0]]
+            i += after_hours()
+            i += [' same => n%s,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % ('(open)' if AI_EXT and AI_HOURS else '', people[0])]
             i += ring(people, r['timeout']) + [' same => n,Hangup()', '']
     o, n_out = [GEN_HEAD], 0
     lines = {t['name']: t['server'] for t in c.execute('SELECT name, server FROM trunks ORDER BY name')}

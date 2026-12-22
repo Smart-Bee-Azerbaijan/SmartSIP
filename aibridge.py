@@ -51,6 +51,7 @@ SMS_MAX = 300
 NOTES = env('SUMMARY_MODEL', 'gemini-flash-lite-latest')    # zəng bitəndə söhbətdən iki cümləlik xülasə yazır; '0': yazılmır
 RECALL_DAYS = int(env('RECALL_DAYS', '14'))        # eyni nömrənin əvvəlki zənglərinin xülasəsi operatora neçə gün göstərilir; 0: göstərilmir
 HOURS = env('HOURS')                               # ofisin iş vaxtı, məs. «1-5 10:00-18:00» (1 = bazar ertəsi); boşdursa, rejim yoxdur
+HOLIDAYS = set(re.findall(r'\d{2}\.\d{2}(?:\.\d{4})?', env('HOLIDAYS')))   # qeyri-iş günləri: «01.01, 20.01, 09.03.2027» (ilsiz yazılan hər il təkrarlanır)
 SMS_NOTICE = env('SMS_NOTICE', '1') != '0'         # mesaj yazılanda mobil nömrəyə «müraciətiniz qeydə alındı» SMS-i
 MOBILE = re.compile(r'^994(10|50|51|55|60|70|77|99)\d{7}$')     # yalnız yerli mobil nömrə: xaricə və şəhər nömrəsinə SMS getmir
 LINK = re.compile(r'(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:/\S*)?', re.I)
@@ -238,9 +239,10 @@ def closed(now=None):
         return ''
     n = now or datetime.now(TZ)
     d1, d2, h1, m1, h2, m2 = (int(x or 0) for x in m.groups())
-    if d1 <= n.weekday() + 1 <= d2 and (h1, m1) <= (n.hour, n.minute) < (h2, m2):
+    holiday = n.strftime('%d.%m') in HOLIDAYS or n.strftime('%d.%m.%Y') in HOLIDAYS
+    if not holiday and d1 <= n.weekday() + 1 <= d2 and (h1, m1) <= (n.hour, n.minute) < (h2, m2):
         return ''
-    return '%s–%s, %02d:%02d–%02d:%02d' % (DAYS[d1 - 1], DAYS[d2 - 1], h1, m1, h2, m2)
+    return '%s–%s, %02d:%02d–%02d:%02d%s' % (DAYS[d1 - 1], DAYS[d2 - 1], h1, m1, h2, m2, '; bu gün bayram günüdür' if holiday else '')
 
 
 def recall(caller):
@@ -265,8 +267,9 @@ def instruction(exts, texts, answers, caller='', off=(), shelf=None, shut=''):
     if caller:
         out.append(caller)
     if shut:
-        out.append('Ofis hazırda bağlıdır (iş vaxtı: %s). Zəngi əməkdaşa köçürmə və «birləşdirim» demə: bağlı olduğunu bir cümlə ilə de, '
-                   'özün cavab verə bildiyin suala cavab ver, qalanı üçün mesaj götür və iş vaxtında zəng ediləcəyini bildir.' % shut)
+        out.append('Ofis hazırda bağlıdır (iş vaxtı: %s). İlk cümləndə bunu bildir: «Hazırda iş saatı deyil». Dərhal ardınca zəngin səbəbini '
+                   'soruş, adını və əlaqə nömrəsini öyrən, take_message ilə qeyd et və iş vaxtında onunla əlaqə saxlanacağını bildir. '
+                   'Zəngi əməkdaşa köçürmə və «birləşdirim» demə. Özün cavab verə bildiyin suala qısa cavab verə bilərsən.' % shut)
     named = ['%s — %s%s' % (e, x, ' (telefonu hazırda qoşulu deyil: köçürmə, mesaj təklif et)' if e in off else '') for e, x in exts.items() if x]
     if named:
         out.append('Köçürmək mümkün olan daxili nömrələr:\n' + '\n'.join(named))
