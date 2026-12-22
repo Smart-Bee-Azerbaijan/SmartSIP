@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.11.0'
+VERSION = '0.12.2'
 
 
 def env(name, default=None):
@@ -39,6 +39,9 @@ ASTERISK = env('ASTERISK_BIN', '/usr/sbin/asterisk')
 # AI köməkçi (aibridge.py): açar və nömrə verilibsə, dialplan-a əlavə olunur.
 AI_EXT = (env('AI_EXTENSION') or '').strip() if (os.environ.get('ELEVENLABS_AGENT_ID') or os.environ.get('GEMINI_API_KEY') or '').strip() else ''
 AI_PORT = int(env('AI_PORT') or 9092)
+# Əlavə AI operatorlar (ayrı körpü xidməti, ayrı bilik): «901:9093,902:9094» — nömrə:port.
+AI_EXTRA = {e: int(p) for e, p in re.findall(r'(9\d{2}):(\d{4,5})', env('AI_EXTRA') or '') if AI_EXT and e != AI_EXT}
+AI_ALL = ({AI_EXT} if AI_EXT else set()) | set(AI_EXTRA)
 AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
 # Salamlama yazısı (uzantısız yol): səslənəndə daxili nömrə yığmaq olar, yığılmasa AI cavab verir.
 AI_WELCOME = (env('AI_WELCOME') or '').strip()
@@ -367,7 +370,7 @@ def call_transfer(d):
     chan, ext = str(d.get('chan') or ''), str(d.get('ext') or '')
     if not re.fullmatch(r'[\w/@.:;+\-]{1,120}', chan) or chan not in live_channels():
         raise UserError('Bu zəng artıq bitib.')
-    if ext not in ext_names() and not (AI_EXT and ext == AI_EXT):
+    if ext not in ext_names() and ext not in AI_ALL:
         raise UserError('Daxili nömrə seçin.')
     cli('channel redirect %s %s,%s,1' % (chan, DIAL_CONTEXT, ext))
     call_log('transfer', ext, 'zəng paneldən %s nömrəsinə ötürüldü' % ext)
@@ -689,12 +692,18 @@ def render(rows):
                   ' same => n,GotoIf($["${SSEXT}" = "" | "${SSEXT}" = "%s"]?ai)' % AI_EXT,
                   ' same => n,GotoIf(${DIALPLAN_EXISTS(%s,${SSEXT},1)}?%s,${SSEXT},1)' % (DIAL_CONTEXT, DIAL_CONTEXT)]
         # AI zəngi köçürmək istəyəndə SSNEXT-i yazır; əməkdaş cavab verməsə, zəng edən AI-a qayıdır (SSFAIL).
-        d += [' same => n(ai),MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
-              ' same => n(ask),Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,gL(%d))' % (AI_PORT, (AI_MAX_SECONDS + 15) * 1000),
-              ' same => n,GotoIf($["${SSNEXT}" = ""]?end)', ' same => n,Set(SSTO=${SSNEXT})', ' same => n,Set(SSNEXT=)']
-        d += ring(['${SSTO}'], 25)
-        d += [' same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?end)',
-              ' same => n,Set(SSFAIL=${SSTO})', ' same => n,Goto(ask)', ' same => n(end),Hangup()']
+        def talk(port):
+            return ([' same => n(ai),MixMonitor(${UNIQUEID}-${CALLERID(num)}-${EXTEN}.wav)',
+                     ' same => n(ask),Dial(UnicastRTP/127.0.0.1:%d/c(slin),10,gL(%d))' % (port, (AI_MAX_SECONDS + 15) * 1000),
+                     ' same => n,GotoIf($["${SSNEXT}" = ""]?end)', ' same => n,Set(SSTO=${SSNEXT})', ' same => n,Set(SSNEXT=)']
+                    + ring(['${SSTO}'], 25)
+                    + [' same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?end)',
+                       ' same => n,Set(SSFAIL=${SSTO})', ' same => n,Goto(ask)', ' same => n(end),Hangup()'])
+        d += talk(AI_PORT)
+        for e, port in sorted(AI_EXTRA.items()):        # əlavə operator: öz körpüsü, salam səsi yoxdur
+            # Qısa sükut: bəzi operatorlar bizdən ilk səs paketi getməyincə zəng edənin səsini göndərmir, körpü isə səs gəlməyincə başlamır.
+            d += (['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % e] + tone
+                  + [' same => n,Answer()', ' same => n,Playback(silence/1)'] + talk(port))
         # Heç bir qaydaya uyğun gəlməyən nömrə: AI salamlayır və nömrənin təyin edilmədiyini deyir.
         for pat in ('_X', '_X.'):
             d += ['exten => %s,1,NoOp(SmartSIP unknown: ${CALLERID(num)} -> ${EXTEN})' % pat] + tone + [' same => n,Answer()',
@@ -1150,8 +1159,8 @@ def render_routing(c):
         for num in json.loads(r['numbers']):
             n_in += 1
             i += ['exten => %s,1,NoOp(%s ${CALLERID(num)} -> %s)' % (num, MARK_IN, '+'.join(dest))]
-            if AI_EXT and dest[0] == AI_EXT:        # zəngi AI köməkçi qarşılayır; yazını və köçürməni onun dialplanı edir
-                i += [' same => n,Goto(%s,%s,1)' % (DIAL_CONTEXT, AI_EXT), '']
+            if dest[0] in AI_ALL:                   # zəngi AI köməkçi qarşılayır; yazını və köçürməni onun dialplanı edir
+                i += [' same => n,Goto(%s,%s,1)' % (DIAL_CONTEXT, dest[0]), '']
                 continue
             people = [e for e in dest if not re.fullmatch(r'9\d{2}', e)]      # AI söndürülüb: ardınca yazılan nömrələr çalır
             if not people:
@@ -1160,13 +1169,19 @@ def render_routing(c):
             i += [' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-%s.wav,b)' % people[0]]
             i += ring(people, r['timeout']) + [' same => n,Hangup()', '']
     o, n_out = [GEN_HEAD], 0
+    lines = {t['name']: t['server'] for t in c.execute('SELECT name, server FROM trunks ORDER BY name')}
     for r in c.execute('SELECT * FROM outbound_rules ORDER BY position, id').fetchall():
         n_out += 1
         o += ['exten => %s,1,NoOp(%s ${EXTEN})' % (r['pattern'], MARK_OUT),
               ' same => n,Set(CALLEDNUM=%s${EXTEN:%d})' % (r['prepend'], r['strip']),
               ' same => n,MixMonitor(${UNIQUEID}-${CALLERID(num)}-${CALLEDNUM}.wav)',
-              ' same => n,Dial(PJSIP/${CALLEDNUM}@%s,%d)' % (r['trunk'], r['timeout']),
-              ' same => n,Hangup()', '']
+              ' same => n,Dial(PJSIP/${CALLEDNUM}@%s,%d)' % (r['trunk'], r['timeout'])]
+        # Xətt məşğuldursa (operator ikinci zəngi rədd edir), eyni operatorun o biri nömrələri ilə yenidən yığılır.
+        # Zəng edilən adam məşğuldursa (BUSY), yenidən yığılmır.
+        for spare in [n for n, srv in lines.items() if n != r['trunk'] and srv == lines.get(r['trunk'])]:
+            o += [' same => n,GotoIf($["${DIALSTATUS}" = "CHANUNAVAIL" | "${DIALSTATUS}" = "CONGESTION" | "${HANGUPCAUSE}" = "21"]?:end)',
+                  ' same => n,Dial(PJSIP/${CALLEDNUM}@%s,%d)' % (spare, r['timeout'])]
+        o += [' same => n(end),Hangup()', '']
     return '\n'.join(p), '\n'.join(i), '\n'.join(o), n_in, n_out
 
 
@@ -1487,9 +1502,9 @@ def inbound_save(rid, data):
 
     def mutate(c):
         known = {r['ext'] for r in c.execute('SELECT ext FROM extensions')}
-        if AI_EXT and AI_EXT in dest[1:]:
-            raise UserError('AI köməkçinin nömrəsi (%s) yalnız birinci yazıla bilər: ardınca yazılan nömrələr AI söndürüləndə çalır.' % AI_EXT)
-        bad = [e for e in dest if e not in known and not (AI_EXT and e == AI_EXT)]
+        if AI_ALL & set(dest[1:]):
+            raise UserError('AI köməkçinin nömrəsi yalnız birinci yazıla bilər: ardınca yazılan nömrələr AI söndürüləndə çalır.')
+        bad = [e for e in dest if e not in known and e not in AI_ALL]
         if bad:
             raise UserError('Belə daxili nömrə yoxdur: ' + ', '.join(bad))
         for r in c.execute('SELECT id, numbers FROM inbound_routes').fetchall():

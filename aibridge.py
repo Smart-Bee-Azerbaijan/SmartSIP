@@ -63,6 +63,10 @@ DB = os.path.join(os.environ.get('SMARTSIP_STATE_DIR') or '/var/lib/smartsip', '
 SAVED = os.path.join(os.path.dirname(DB), 'sounds', 'ai')   # yadda saxlanılmış səslər; fayl silinsə, yenidən yazılır
 ASTERISK = os.environ.get('SMARTSIP_ASTERISK_BIN') or '/usr/sbin/asterisk'
 AI_EXT = env('EXTENSION')
+# İkinci operator (ayrı xidmət, ayrı port): PROFILE=kids yalnız adı «[kids]» ilə başlayan bacarıqları oxuyur; əsas operator
+# belə bacarıqları görmür. TRANSFER=104,105 köçürmək mümkün olan nömrələri məhdudlaşdırır (boşdursa, hamısı).
+PROFILE = env('PROFILE').lower()
+ONLY = set(re.findall(r'\d{2,6}', env('TRANSFER')))
 CDR = os.environ.get('SMARTSIP_CDR') or '/var/log/asterisk/cdr-csv/Master.csv'
 
 TZ = timezone(timedelta(hours=int(os.environ.get('SMARTSIP_TZ_HOURS') or 4)))
@@ -109,6 +113,11 @@ STANDARD = {
 }
 
 
+def mine(name):
+    tag = re.match(r'\s*\[([^\]]+)\]', name or '')
+    return (tag.group(1).strip().lower() if tag else '') == PROFILE
+
+
 def rows(sql, args=()):
     try:
         with closing(sqlite3.connect('file:%s?mode=ro' % DB, uri=True, timeout=3)) as c:
@@ -136,6 +145,8 @@ def skills(opened=None):
     listed = rows('SELECT name, body, lazy FROM ai_skills WHERE enabled=1 ORDER BY id') or [
         r + (0,) for r in rows('SELECT name, body FROM ai_skills WHERE enabled=1 ORDER BY id')]     # baza hələ köhnə sxemdədir
     for name, body, lazy in listed:
+        if not mine(name):
+            continue
         for key, when, lines in ANSWER.findall(body):
             answers[key] = {'when': '' if key in STANDARD else when.strip(),
                             **{l[:2]: l[3:].strip() for l in lines.splitlines() if l[3:].strip()}}
@@ -160,7 +171,9 @@ def staff_names():
     """{nömrə: ad}: bacarıqdakı əməkdaş sətri, o yoxdursa, paneldəki ad, o da yoxdursa, telefonun zəng edəndə göstərdiyi ad.
     Sınaq adları götürülmür."""
     names, listed = {}, {}
-    for (body,) in rows('SELECT body FROM ai_skills WHERE enabled=1 ORDER BY id'):
+    for name, body in rows('SELECT name, body FROM ai_skills WHERE enabled=1 ORDER BY id'):
+        if not mine(name):
+            continue
         listed.update((e, '' if n.strip() == '-' else n.strip()) for e, n in PERSON.findall(body))
     try:
         with open(CDR, 'rb') as f:
@@ -171,7 +184,8 @@ def staff_names():
                     names[m.group(2)] = m.group(1).strip()
     except (OSError, csv.Error) as e:
         log('zəng tarixçəsi oxunmadı: %s' % e)
-    return {e: listed[e] if e in listed else n or names.get(e, '') for e, n in rows('SELECT ext, name FROM extensions ORDER BY ext')}
+    return {e: listed[e] if e in listed else n or names.get(e, '') for e, n in rows('SELECT ext, name FROM extensions ORDER BY ext')
+            if not ONLY or e in ONLY}
 
 
 def offline(exts):
@@ -674,7 +688,7 @@ class Call(threading.Thread):
                 with closing(sqlite3.connect(DB, timeout=5)) as c, c:
                     c.execute('INSERT INTO ai_messages(at, caller, name, phone, body) VALUES(?,?,?,?,?)', (
                         datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), self.caller, text('name', 80) or self.staff.get(self.caller, ''), phone,
-                        text('message', 1000)))
+                        ('[%s] ' % PROFILE if PROFILE else '') + text('message', 1000)))
             except sqlite3.Error as e:
                 log('zəng %d: mesaj yazılmadı: %s' % (self.addr[1], e))
                 return {'error': 'Mesaj yadda saxlanmadı. Üzr istə və sonra zəng etməsini xahiş et.'}
