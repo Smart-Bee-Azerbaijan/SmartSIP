@@ -72,6 +72,8 @@ THINK = env('THINK')
 # belə bacarıqları görmür. TRANSFER=104,105 köçürmək mümkün olan nömrələri məhdudlaşdırır (boşdursa, hamısı).
 PROFILE = env('PROFILE').lower()
 ONLY = set(re.findall(r'\d{2,6}', env('TRANSFER')))
+# VIA=200:204 — çöldən zəng edən 200-ü istəyəndə zəng birbaşa ona yox, 204-ə (qəbul) köçürülür; əməkdaşın öz zəngi birbaşa keçir.
+VIA = dict(re.findall(r'(\d{2,6})\s*:\s*(\d{2,6})', env('VIA')))
 CDR = os.environ.get('SMARTSIP_CDR') or '/var/log/asterisk/cdr-csv/Master.csv'
 
 TZ = timezone(timedelta(hours=int(os.environ.get('SMARTSIP_TZ_HOURS') or 4)))
@@ -720,6 +722,9 @@ class Call(threading.Thread):
             e = re.sub(r'\D', '', text('extension', 10))
             if e not in self.exts:
                 return {'error': 'Belə daxili nömrə yoxdur.'}
+            if e in VIA and re.sub(r'\D', '', self.caller) not in self.staff:
+                log('köçürmə %s əvəzinə %s (qəbul)' % (e, VIA[e]))
+                e = VIA[e]
             if not self.peer:
                 return {'error': 'Köçürmə hazırda alınmır. Mesaj götürməyi təklif et.'}
             if self.shut:
