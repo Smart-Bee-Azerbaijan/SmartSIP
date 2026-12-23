@@ -47,7 +47,7 @@ MAX_SECONDS = int(env('MAX_SECONDS', '600'))
 SMS_CALL = int(env('SMS_PER_CALL', '2'))          # zəng edənin istəyi ilə SMS: bir zəngdə, bir nömrəyə gündə, cəmi gündə
 SMS_NUMBER = int(env('SMS_PER_NUMBER', '3'))
 SMS_DAY = int(env('SMS_PER_DAY', '50'))
-SMS_MAX = 300
+SMS_MAX = int(env('SMS_MAX', '300'))             # ən uzun SMS mətni; 160 = latın hərfli bir hissəlik SMS
 NOTES = env('SUMMARY_MODEL', 'gemini-flash-lite-latest')    # zəng bitəndə söhbətdən iki cümləlik xülasə yazır; '0': yazılmır
 RECALL_DAYS = int(env('RECALL_DAYS', '14'))        # eyni nömrənin əvvəlki zənglərinin xülasəsi operatora neçə gün göstərilir; 0: göstərilmir
 # Müştəri bazası (CRM): operator zəng edəni nömrəsindən tanıyır və avtomobilin vəziyyətini dövlət nömrə nişanına görə yoxlayır.
