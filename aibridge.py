@@ -298,20 +298,48 @@ def crm_lines(d):
     return out
 
 
+def address(who):
+    """Bazadakı ad və ya şirkətə görə (müraciət qaydası, salamdan sonra deyiləcək ilk cümlənin tapşırığı). Bazada cins yazılmır:
+    «bəy» / «xanım» seçimini model adın özündən çıxarır və əmin deyilsə, titulsuz müraciət edir."""
+    if not isinstance(who, dict):
+        return '', ''
+    word = lambda v: ' '.join(str(v or '').replace('«', '"').replace('»', '"').split())[:80]
+    name, company = word(who.get('name')), word(who.get('company'))
+    title = ('Adın yalnız birinci sözünü (adı, soyadsız) işlət: kişi adıdırsa «bəy», qadın adıdırsa «xanım» əlavə et («Əli bəy», «Aysel xanım»). '
+             'Adın kişi və ya qadın adı olduğuna əmin deyilsənsə, «bəy» və ya «xanım» demə: ad və soyadla müraciət et. Rusca danışırsa, '
+             'adı ilə və «Вы» ilə müraciət et, «bəy» / «xanım» işlətmə.')
+    tail = (' Adı hər cümlədə təkrarlama: salamda, sağollaşanda və yeri gələndə. Nömrə ortaq ola bilər: zəng edən başqa adam olduğunu desə, '
+            'üzr istə və adsız davam et. Bu məlumat yalnız müraciət üçündür: zəng edənin özü soruşmasa, bazada olduğunu ayrıca elan etmə.')
+    if who.get('kind') == 'company' and company:
+        rule = ('Zəng edən bazada hüquqi şəxsin nümayəndəsi kimi qeyddədir: şirkət «%s»%s. Ona şirkətin nümayəndəsi kimi, hörmətlə müraciət et, '
+                'məsələn: «Buyurun, %s şirkətinin nümayəndəsi, sizi dinləyirəm.»%s' % (
+                    company, ', məsul şəxsin adı «%s»' % name if name else '', company,
+                    ' Məsul şəxsə adı ilə də müraciət edə bilərsən. ' + title if name else ''))
+        return rule + tail, ('Zəng edən «%s» şirkətinin nümayəndəsidir%s. Salam artıq deyilib, təkrarlama. İndi yalnız bir qısa cümlə ilə ona şirkətin '
+                             'nümayəndəsi kimi müraciət et, dinlədiyini bildir və sus. Məsələn: «Buyurun, %s şirkətinin nümayəndəsi, sizi dinləyirəm.»' % (
+                                 company, ' (məsul şəxs: %s)' % name if name else '', company))
+    if not name:
+        return '', ''
+    return ('Zəng edənin adı bazada var: «%s». Ona adı ilə, hörmətlə müraciət et. %s%s' % (name, title, tail),
+            'Zəng edənin adı: «%s». Salam artıq deyilib, təkrarlama. İndi yalnız bir qısa cümlə ilə ona adı ilə müraciət et, dinlədiyini bildir və '
+            'sus. Məsələn: «Əli bəy, buyurun, sizi dinləyirəm.» %s' % (name, title))
+
+
 def crm_caller(caller, staff):
-    """Zəng edənin nömrəsi bazadadırsa, təlimat sətri; əməkdaş, gizli və qısa nömrə üçün baza soruşulmur."""
+    """Zəng edənin nömrəsi bazadadırsa, (təlimat sətri, ilk müraciətin tapşırığı); əməkdaş, gizli və qısa nömrə üçün baza soruşulmur."""
     d = re.sub(r'\D', '', caller)
     if not CRM or d in staff or len(d) < 9:
-        return ''
+        return '', ''
     found = crm('caller', 2.5, phone=d) or {}
+    rule, hail = address(found.get('caller'))
     lines = crm_lines(found) if found.get('found') else []
     if not lines:
-        return ''
+        return rule, hail
     name = ' '.join(str(found.get('name') or '').split())[:80]
-    return ('Zəng edənin nömrəsi müştəri bazasındadır (yalnız sənin üçün, özün birinci elan etmə)%s. Bu nömrəyə bağlı sifarişlər:\n%s\n'
+    return ((rule + '\n' if rule else '') + 'Zəng edənin nömrəsi müştəri bazasındadır (sifarişləri yalnız sənin üçün, özün birinci elan etmə)%s. Bu nömrəyə bağlı sifarişlər:\n%s\n'
             'Maşınının nə yerdə olduğunu soruşsa, nişanı soruşmadan bu məlumata əsasən cavab ver. Başqa maşın barədə soruşsa, check_vehicle çağır. '
             'Nömrə ortaq ola bilər: maşını adı ilə təsdiqlət («Hyundai Elantra barədə soruşursunuz?»).' % (
-                ': adı %s' % name if name else '', '\n'.join(lines)))
+                ': adı %s' % name if name and not rule else '', '\n'.join(lines))), hail
 
 
 def closed(now=None):
@@ -753,6 +781,7 @@ class Call(threading.Thread):
         self.key, self.rec, self.rec_text = '', None, ''
         self.voiced = 0.0                               # zəng edənə son səs paketinin vaxtı
         self.client = None                              # müştəri bazasından zəng edən haqqında sətir; None: hələ soruşulmayıb
+        self.hail, self.keep = '', False                # salam yazısından sonra adı ilə müraciətin tapşırığı; yazı kəsilmədən ardınca deyilir
         self.finder = threading.Thread(target=self.find_channel, daemon=True)
 
     # Asterisk kanalları
@@ -775,10 +804,10 @@ class Call(threading.Thread):
 
     def new_turn(self):
         """Modelin yeni cavabı: əvvəlki hazır yazı hələ oxunursa, zəng edən onu kəsib."""
-        if self.fresh and self.clip:
+        if self.fresh and self.clip and not self.keep:
             self.out.clear()
         if self.fresh:
-            self.fresh = self.clip = self.spoke = False
+            self.fresh = self.clip = self.spoke = self.keep = False
 
     def play(self, key, lang, result):
         """Hazır yazını növbəyə qoyur; model danışmır. Yazı yoxdursa, cümləni modelin özü deyir."""
@@ -981,7 +1010,9 @@ class Call(threading.Thread):
         texts, self.answers, self.shelf = split_ready(*skills(self.opened))
         self.shut = '' if re.sub(r'\D', '', self.caller) in self.staff else closed()      # əməkdaş istənilən vaxt köçürülür
         if self.client is None:                         # bir zəngdə bir dəfə: bağlantı yenilənəndə baza təkrar soruşulmur
-            self.client = crm_caller(self.caller, self.staff)
+            self.client, self.hail = crm_caller(self.caller, self.staff)
+            if self.hail and self.rec is not None:      # salamı model adla deyəcək: bu salam ümumi yazı kimi saxlanmır
+                self.rec, self.hail = None, ''
         text = instruction(self.exts, texts, self.answers, '\n\n'.join(x for x in (who(self.caller, self.staff), self.client, recall(self.caller)) if x),
                            offline(self.exts), self.shelf, self.shut)
         self.know = '\n'.join([text] + list(self.shelf.values())).lower()
@@ -1019,6 +1050,10 @@ class Call(threading.Thread):
             if not self.greeted:
                 self.greeted = True
                 self.ws.send({'realtimeInput': {'text': self.first}})
+            elif self.hail and not self.heard_at and not self.script[1:] and not (self.failed or self.unknown):      # salam yazıdan oxunub, zəng edən hələ danışmayıb
+                self.keep = True
+                self.ws.send({'realtimeInput': {'text': self.hail}})
+            self.hail = ''
         c = m.get('serverContent') or {}
         if c.get('interrupted'):                        # zəng edən sözünü kəsdi: növbədəki səsi at
             self.out.clear()
