@@ -883,6 +883,10 @@ class Call(threading.Thread):
             if STAFF_SMS and can_text() and MOBILE.match(STAFF_SMS) and not self.alerted and re.sub(r'\D', '', self.caller) not in self.staff:
                 self.alerted = True                 # bir zəngdən bir bildiriş; zəng edənin SMS həddinə düşmür
                 self.sms_go(STAFF_SMS, staff_text(text('name', 40), re.sub(r'[^\d+]', '', phone)[:15], text('message', 300)))
+            if self.logged:                             # bazanın zəng jurnalında «geri zəng gözləyənlər» siyahısına düşür
+                threading.Thread(target=cc_post, daemon=True, args=('callback', {
+                    'call_uid': self.uid, 'category': 'other', 'phone': re.sub(r'[^\d+]', '', phone)[:20], 'reason': text('message', 240),
+                    'summary': ' — '.join(x for x in (text('name', 80), text('message', 600)) if x)})).start()
             to = sms.msisdn(phone)
             if SMS_NOTICE and can_text() and MOBILE.match(to) and self.sms_room(to):
                 self.sms_go(to, NOTICE.get(a.get('lang')) or NOTICE['az'])
