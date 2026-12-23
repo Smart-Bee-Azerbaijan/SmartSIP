@@ -7,7 +7,7 @@ Asterisk konfiqurasiyası ondan yaradılır; hər dəyişiklik ehtiyat nüsxə +
 geri qaytarma ilə tətbiq olunur. İdarəetməni aktiv etmək üçün bir dəfə: `smartsip.py adopt`.
 Asılılıq yoxdur (yalnız Python 3 standart kitabxanası). Ayarlar: bax .env.example.
 """
-import base64, csv, hmac, ipaddress, json, os, platform, re, secrets, shutil, socket, sqlite3, subprocess, sys, threading, time
+import base64, csv, hashlib, hmac, ipaddress, json, os, platform, re, secrets, shutil, socket, sqlite3, subprocess, sys, threading, time
 from collections import Counter
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.13.1'
+VERSION = '0.14.0'
 
 
 def env(name, default=None):
@@ -42,6 +42,9 @@ AI_PORT = int(env('AI_PORT') or 9092)
 # Əlavə AI operatorlar (ayrı körpü xidməti, ayrı bilik): «901:9093,902:9094» — nömrə:port.
 AI_EXTRA = {e: int(p) for e, p in re.findall(r'(9\d{2}):(\d{4,5})', env('AI_EXTRA') or '') if AI_EXT and e != AI_EXT}
 AI_ALL = ({AI_EXT} if AI_EXT else set()) | set(AI_EXTRA)
+# Tətbiq üçün əməkdaş siyahısı: Asterisk-in statik HTTP qovluğunda alt qovluq (məs. /var/lib/asterisk/static-http/smartcall/dir).
+# Hər nömrənin öz faylı var, adı SIP parolundan törəyir: siyahını yalnız parolu bilən tətbiq aça bilir. Boşdursa, siyahı yazılmır.
+DIRECTORY = (env('DIRECTORY') or '').strip()
 AI_MAX_SECONDS = int(env('AI_MAX_SECONDS') or 600)
 # İş vaxtı («1-5 10:00-18:00») və qeyri-iş günləri («01.01, 09.03.2027»): bu vaxtdan kənar şəhər zəngini əməkdaş əvəzinə AI qarşılayır.
 AI_HOURS = re.fullmatch(r'\s*([1-7])\s*-\s*([1-7])\s+(\d{1,2}):?(\d{2})?\s*-\s*(\d{1,2}):?(\d{2})?\s*', env('AI_HOURS') or '')
@@ -864,6 +867,7 @@ def company_set(ext, company):
         c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'update', ext, 'şirkət: ' + (company or '—')))
         c.commit()
     _cache.pop('status', None)
+    directory_publish()
 
 
 def company_create(d):
@@ -877,6 +881,7 @@ def company_create(d):
         c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'company-create', '', name))
         c.commit()
     _cache.pop('status', None)
+    directory_publish()
     return companies_get()
 
 
@@ -890,7 +895,55 @@ def company_delete(d):
         c.execute('INSERT INTO audit(at, action, ext, detail) VALUES(?,?,?,?)', (now_s(), 'company-delete', '', name))
         c.commit()
     _cache.pop('status', None)
+    directory_publish()
     return companies_get()
+
+
+def directory_publish():
+    """Əməkdaş siyahısını (nömrə, ad, şirkət) tətbiq üçün yazır. Xəta panelin işinə mane olmur."""
+    if not DIRECTORY or not managed():
+        return 0
+    try:
+        with closing(db()) as c:
+            rows = c.execute('SELECT ext, name, company, password, updated FROM extensions ORDER BY ext').fetchall()
+            firms = [r[0] for r in c.execute('SELECT name FROM companies ORDER BY position, name')]
+            # Paneldə adı yazılmayan nömrənin adı AI köməkçinin əsas əməkdaş siyahısından götürülür: «100: Ad, Şirkət»
+            listed = {}
+            for name, text in c.execute('SELECT name, body FROM ai_skills WHERE enabled=1 ORDER BY id'):
+                if not re.match(r'\s*\[', name or ''):         # yalnız əsas operatorun bacarıqları
+                    for e, line in re.findall(r'(?m)^(\d{2,6})[ \t]*:[ \t]*(\S.*)$', text):
+                        listed.setdefault(e, [x.strip() for x in line.split(',', 1)])
+        people = []
+        for r in rows:
+            hint = listed.get(r['ext']) or ['']
+            name = r['name'] or ('' if hint[0] == '-' else hint[0])
+            firm = r['company'] or next((f for f in firms if len(hint) > 1 and f.lower() == hint[1].lower()), '')
+            if name:
+                people.append({'ext': r['ext'], 'name': name, 'company': firm})
+        body = json.dumps({'updated': max([r['updated'] for r in rows] or ['']), 'companies': firms, 'people': people},
+                          ensure_ascii=False, separators=(',', ':'))
+        os.makedirs(DIRECTORY, exist_ok=True)
+        keep = set()
+        for r in rows:
+            f = hashlib.sha256(('smartcall-directory:%s:%s' % (r['ext'], r['password'])).encode()).hexdigest() + '.json'
+            keep.add(f)
+            path = os.path.join(DIRECTORY, f)
+            if read_raw(path) != body:
+                write_atomic(path, body)
+        for f in os.listdir(DIRECTORY):
+            if f.endswith('.json') and f not in keep:      # silinmiş nömrə və ya dəyişmiş parol: köhnə ünvan bağlanır
+                os.remove(os.path.join(DIRECTORY, f))
+        return len(keep)
+    except Exception as e:
+        print('Əməkdaş siyahısı yazılmadı: %s' % e, flush=True)
+        return 0
+
+
+def directory_loop():
+    """AI köməkçinin əməkdaş siyahısı dəyişəndə də tətbiqdəki siyahı yenilənsin."""
+    while True:
+        directory_publish()
+        time.sleep(600)
 
 
 def names_get():
@@ -1313,6 +1366,7 @@ def apply_change(action, target, mutate, verify, detail='', trunks=False):
     with _lock:
         for k in ('status', 'ext_names', 'diag'):
             _cache.pop(k, None)
+    directory_publish()
 
 
 def sync_ai():
@@ -2555,6 +2609,7 @@ if __name__ == '__main__':
             raise SystemExit('SMARTSIP_PASSWORD təyin edilməyib (bax: .env.example)')
         if os.path.exists(DB):
             migrate()
+            threading.Thread(target=directory_loop, daemon=True).start()
             threading.Thread(target=sync_ai, daemon=True).start()
             threading.Thread(target=push_loop, daemon=True).start()
             threading.Thread(target=weekly_loop, daemon=True).start()
