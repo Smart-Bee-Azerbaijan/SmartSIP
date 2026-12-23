@@ -56,6 +56,8 @@ RECALL_DAYS = int(env('RECALL_DAYS', '14'))        # eyni nömrənin əvvəlki z
 CRM_URL = env('CRM_URL').rstrip('/')
 CRM_TOKEN = env('CRM_TOKEN')
 CRM = CRM_URL.startswith('https://') and bool(CRM_TOKEN)
+CC_LOG = CRM and env('CRM_CC', '0') == 'log'        # zənglər bazanın zəng jurnalına yazılır: yalnız qeyd, söhbətə təsir etmir
+CC_DID = ''.join(x for x in env('CRM_DID', '') if x.isdigit())    # bu operatorun cavab verdiyi şəhər nömrəsi: jurnalda göstərilir
 CRM_SEND = CRM and env('CRM_SEND', '0') == '1'      # SMS və WhatsApp bazanın öz kanalı ilə getsin (onun göndərən adı / nömrəsi)       # token şifrəsiz ünvana göndərilmir
 HOURS = env('HOURS')                               # ofisin iş vaxtı, məs. «1-5 10:00-18:00» (1 = bazar ertəsi); boşdursa, rejim yoxdur
 HOLIDAYS = set(re.findall(r'\d{2}\.\d{2}(?:\.\d{4})?', env('HOLIDAYS')))   # qeyri-iş günləri: «01.01, 20.01, 09.03.2027» (ilsiz yazılan hər il təkrarlanır)
@@ -702,6 +704,19 @@ def speak(text):
     return raw
 
 
+def cc_post(path, body, timeout=6):
+    """Bazanın zəng jurnalına sorğu (dict); cavab gəlməsə None."""
+    try:
+        req = urllib.request.Request('%s/call-center/%s' % (CRM_URL, path), json.dumps(body).encode(), {
+            'Authorization': 'Bearer ' + CRM_TOKEN, 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'SmartSIP'})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read(200000).decode('utf-8'))
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError) as e:
+        log('zəng jurnalı cavab vermədi (%s): %s' % (path, type(e).__name__))
+        return None
+
+
 def note(rid, said, port):
     """Söhbətdən iki cümləlik xülasə yazır (ai_calls.summary). Söhbətin özü heç yerdə saxlanmır."""
     ask = ('Aşağıda ofisin telefon operatoru (süni intellekt) ilə zəng edənin söhbətinin mətni var; səsdən yazıldığı üçün sözlər səhv ola bilər. '
@@ -781,6 +796,8 @@ class Call(threading.Thread):
         self.key, self.rec, self.rec_text = '', None, ''
         self.voiced = 0.0                               # zəng edənə son səs paketinin vaxtı
         self.client = None                              # müştəri bazasından zəng edən haqqında sətir; None: hələ soruşulmayıb
+        self.uid = '%s-%s' % (datetime.now(TZ).strftime('%Y%m%d%H%M%S'), os.urandom(6).hex())     # zəng jurnalında bu zəngin açarı
+        self.logged, self.topic = None, ''              # zəng jurnala yazılıb (None: hələ cəhd olunmayıb); söhbətin mövzusu
         self.hail = ''                                  # tanınan zəng edən üçün ilk anonsun tapşırığı: «Salam, … bəy, buyurun, sizi dinləyirəm»
         self.finder = threading.Thread(target=self.find_channel, daemon=True)
 
@@ -859,6 +876,7 @@ class Call(threading.Thread):
         if name == 'check_vehicle' and CRM:
             plate = re.sub(r'[^A-Z0-9]', '', text('plate', 30).upper())
             self.script.append('[operator bazada nişanı yoxladı: %s]' % plate)
+            self.topic = 'repair_status'
             found = crm('vehicle', plate=plate) if len(plate) >= 5 else {}
             if found is None:
                 return {'error': 'Baza hazırda cavab vermir. Üzr istə və mesaj götürməyi təklif et.', 'plain': True}
@@ -886,6 +904,8 @@ class Call(threading.Thread):
                 return {'error': 'Köçürülmədi: ofis bağlıdır (iş vaxtı: %s). Bunu de və mesaj götür.' % self.shut}
             if e in offline([e]):
                 return {'error': 'Köçürülmədi: bu telefon hazırda qoşulu deyil. Bunu de və mesaj götürməyi təklif et.'}
+            if self.logged:
+                threading.Thread(target=cc_post, args=('transfer', {'call_uid': self.uid}), daemon=True).start()
             self.after = ('transfer', e, time.monotonic() + 10)
             self.turn_over = False
             return self.play('kocurme', a.get('lang'), 'Köçürülür.')
@@ -1005,8 +1025,16 @@ class Call(threading.Thread):
 
     def lookup(self):
         """Zəng edən müştəri bazasında bir dəfə axtarılır: müraciət qaydası, sifarişləri və adla ilk anons."""
+        if self.logged is None:                         # əməkdaşın zəngi jurnala yazılmır; cavab gözlənilmir, söhbət ləngimir
+            self.logged = False
+            if CC_LOG and re.sub(r'\D', '', self.caller) not in staff_names():
+                threading.Thread(target=self.cc_open, daemon=True).start()
         if self.client is None:
             self.client, self.hail = crm_caller(self.caller, staff_names())
+
+    def cc_open(self):
+        d = cc_post('identify', {'call_uid': self.uid, 'phone': self.caller, 'did': CC_DID})
+        self.logged = bool(d and d.get('enabled') and d.get('ok'))
 
     def load_staff(self):
         self.staff = staff_names()
@@ -1133,6 +1161,10 @@ class Call(threading.Thread):
             log('zəng %d: sərf qeydi yazılmadı: %s' % (self.addr[1], e))
         if rid and KEY and NOTES != '0' and any(x.startswith('Zəng edən') for x in said):
             threading.Thread(target=note, args=(rid, said, self.addr[1]), daemon=True).start()
+        if self.logged:                                 # yekun: müddət və mövzu; söhbətin mətni və xülasəsi göndərilmir
+            used = bool(self.topic or self.opened or self.sent)
+            threading.Thread(target=cc_post, args=('finish', {'call_uid': self.uid, 'duration_sec': sec, 'topic': self.topic or ('general' if used else 'other'),
+                                                              'general_answered': used}), daemon=True).start()
 
     def said_all(self):
         """Son cümlə deyilib: zəngi bitirmək və ya köçürmək olar."""
