@@ -73,6 +73,10 @@ SPEECH = env('SPEECH', 'Tələffüz: Azərbaycan dilində yalnız ədəbi dilin 
                        'sonunu udma. Rəqəmi, tarixi və saatı Azərbaycan dilində sözlə, telefon nömrəsini iki-iki de.')     # qısadır: təlimat hər cavabda yenidən ödənilir
 PROMPT = (PROMPT + ' ' + SPEECH).strip()
 GREETING = env('GREETING', 'Zəng qoşuldu. Salam ver və necə kömək edə biləcəyini soruş.')
+HAIL_UNKNOWN = ('Zəng edən mövcud olmayan daxili nömrə yığıb. Yalnız bu cümlələri olduğu kimi de və sus: «Salam. '
+                'Yığdığınız daxili nömrə mövcud deyil. Kiminlə danışmaq istəyirdiniz?»')
+HAIL_CLOSED = ('Zəng qoşuldu, ofis bağlıdır. Yalnız bu cümlələri olduğu kimi de və sus: «Salam. Hazırda iş saatı deyil. '
+               'Zəhmət olmasa, zənginizin səbəbini deyin, iş vaxtında sizinlə əlaqə saxlayacağıq.»')
 FIRST = env('FIRST_MESSAGE', 'Salam! Sizə necə kömək edə bilərəm?')     # ElevenLabs: ilk cümlə, olduğu kimi səslənir
 
 DB = os.path.join(os.environ.get('SMARTSIP_STATE_DIR') or '/var/lib/smartsip', 'smartsip.db')
@@ -677,7 +681,7 @@ def answer_key(text):
     return hashlib.sha256('\n'.join(('canlı', MODEL, VOICE, PROMPT, text)).encode()).hexdigest()[:16]
 
 
-def speak(text):
+def speak(text, ask=''):
     """Mətni zənglərdə danışan canlı modelin öz səsi ilə bir dəfə səsləndirir: 8 kHz L16, əvvəldəki və sondakı sükut kəsilmiş.
 
     Ayrıca səsləndirmə modeli işlədilmir: eyni ad daşısa da, onun səsi canlı cavabdan fərqlənir və zəng edən iki ayrı adam eşidir."""
@@ -695,7 +699,7 @@ def speak(text):
             select.select([ws], [], [], 0.5)
             for m in ws.poll():
                 if 'setupComplete' in m:
-                    ws.send({'realtimeInput': {'text': 'Zəng edənə yalnız bu cümlələri olduğu kimi, mehriban və təbii səslə de və sus: «%s»' % text}})
+                    ws.send({'realtimeInput': {'text': ask or 'Zəng edənə yalnız bu cümlələri olduğu kimi, mehriban və təbii səslə de və sus: «%s»' % text}})
                 c = m.get('serverContent') or {}
                 for p in (c.get('modelTurn') or {}).get('parts') or []:
                     d = p.get('inlineData')
@@ -756,6 +760,18 @@ def recorder():
     """Hazır cavabları zəng olmayan vaxt bir-bir səsləndirib saxlayır. Paneldə dəyişən cavab bir dəqiqəyə yenidən yazılır."""
     tries = collections.Counter()
     while True:
+        # İlk anons da əvvəlcədən yazılır: yenidən başladıqdan sonrakı ilk zəng də gözləmədən, yaddaşdan başlayır
+        for ask in (GREETING, HAIL_UNKNOWN) + ((HAIL_CLOSED,) if HOURS else ()):
+            said, key = re.findall(r'«([^»]+)»', ask), hashlib.sha256('\n'.join((MODEL, VOICE, PROMPT, ask)).encode()).hexdigest()[:16]
+            if len(said) != 1 or saved(key) or tries[key] > 2 or any(isinstance(t, Call) for t in threading.enumerate()):
+                continue                                # cümləsi açıq yazılmayan anonsu model ilk zəngdə özü qurur
+            try:
+                save(key, speak(said[0], ask), said[0])
+                log('ilk anons səsləndirildi: %s' % said[0][:60])
+                time.sleep(7)
+            except Exception as e:
+                tries[key] += 1
+                log('ilk anons səsləndirilmədi: %s' % str(e)[:80])
         for a in skills()[1].values():
             for text in (a[l] for l in LANGS if l in a):
                 key = answer_key(text)
@@ -1028,11 +1044,9 @@ class Call(threading.Thread):
                     'üzr istə, cavab verilmədiyini de və mesaj götürməyi təklif et.' % self.failed)
         text = GREETING
         if self.unknown:
-            text = ('Zəng edən mövcud olmayan daxili nömrə yığıb. Yalnız bu cümlələri olduğu kimi de və sus: «Salam. '
-                    'Yığdığınız daxili nömrə mövcud deyil. Kiminlə danışmaq istəyirdiniz?»')
+            text = HAIL_UNKNOWN
         elif closed() and re.sub(r'\D', '', self.caller) not in staff_names():
-            text = ('Zəng qoşuldu, ofis bağlıdır. Yalnız bu cümlələri olduğu kimi de və sus: «Salam. Hazırda iş saatı deyil. '
-                    'Zəhmət olmasa, zənginizin səbəbini deyin, iş vaxtında sizinlə əlaqə saxlayacağıq.»')
+            text = HAIL_CLOSED
         else:
             self.lookup()                               # baza tez cavab verir; tanınan zəng edənə salam adı ilə verilir
             text = self.hail or text
