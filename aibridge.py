@@ -358,6 +358,15 @@ def save_title(caller, name, title, basis):
         return False
 
 
+def share_title(caller, name):
+    """Öyrənilmiş müraciəti müştərinin kartına da yazır (fonda, zəngi gözlətmir). Kartda daha etibarlı qeyd varsa, baza onu saxlayır."""
+    d, first = re.sub(r'\D', '', caller), (name.split() or [''])[0].lower()
+    r = rows('SELECT title, basis, name FROM ai_titles WHERE phone=?', (d[-9:],)) if CRM and first else []
+    if r and r[0][2] == first:
+        threading.Thread(target=crm_post, daemon=True,
+                         args=('caller-title', {'phone': d, 'name': name, 'title': r[0][0], 'basis': r[0][1]})).start()
+
+
 def address(who, known=''):
     """Bazadakı ad və ya şirkətə görə (müraciət qaydası, ilk anonsun tapşırığı: tanınan zəng edənə salam adı ilə verilir). Bazada cins yazılmır:
     known əvvəl müəyyən edilmiş tituldur; yoxdursa, model addan və səsdən müəyyən edir, əmin deyilsə, titulsuz müraciət edir."""
@@ -405,7 +414,12 @@ def crm_caller(caller, staff):
     found = crm('caller', 2.5, phone=d) or {}
     who = found.get('caller') if isinstance(found.get('caller'), dict) else {}
     person = ' '.join(str(who.get('name') or '').split())[:80]
-    rule, hail = address(who, known_title(d, person))
+    known = who.get('title') if who.get('title') in ('bəy', 'xanım') else ''     # kartdakı qeyd (əməkdaş da dəyişə bilər) üstündür
+    if not known and who.get('kind') != 'company':
+        known = known_title(d, person)
+        if known:
+            share_title(d, person)
+    rule, hail = address(who, known)
     lines = crm_lines(found) if found.get('found') else []
     if not lines:
         return rule, hail, person
@@ -784,14 +798,19 @@ def speak(text, ask=''):
 
 def cc_post(path, body, timeout=6):
     """Bazanın zəng jurnalına sorğu (dict); cavab gəlməsə None."""
+    return crm_post('call-center/' + path, body, timeout)
+
+
+def crm_post(path, body, timeout=6):
+    """Bazaya yazan sorğu (dict); cavab gəlməsə None."""
     try:
-        req = urllib.request.Request('%s/call-center/%s' % (CRM_URL, path), json.dumps(body).encode(), {
+        req = urllib.request.Request('%s/%s' % (CRM_URL, path), json.dumps(body).encode(), {
             'Authorization': 'Bearer ' + CRM_TOKEN, 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'SmartSIP'})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read(200000).decode('utf-8'))
         return d if isinstance(d, dict) else None
     except (OSError, ValueError) as e:
-        log('zəng jurnalı cavab vermədi (%s): %s' % (path, type(e).__name__))
+        log('baza cavab vermədi (%s): %s' % (path, type(e).__name__))
         return None
 
 
@@ -1107,6 +1126,7 @@ class Call(threading.Thread):
     def titled(self, title, basis):
         """Müraciəti yazır və düzgün salamı növbəti zəngə qədər səsləndirməyə qoyur."""
         if self.person and save_title(self.caller, self.person, title, basis):
+            share_title(self.caller, self.person)
             ask = address({'kind': 'person', 'name': self.person}, title)[1]
             if self.hail and 'şirkətinin nümayəndəsi' not in self.hail:
                 HAILS[hail_key(ask)] = ask
