@@ -40,7 +40,6 @@ KEY = os.environ.get('GEMINI_API_KEY', '').strip()
 AGENT = os.environ.get('ELEVENLABS_AGENT_ID', '').strip()      # yazılıbsa, Gemini əvəzinə ElevenLabs agenti danışır
 MODEL = env('MODEL', 'gemini-4-live')
 VOICE = env('VOICE', 'Kore')
-TTS = env('TTS_MODEL', 'gemini-3.8-flash-tts')      # hazır cavabları bir dəfə səsləndirir
 PORT = int(env('PORT', '9092'))
 MAX_CALLS = int(env('MAX_CALLS', '3'))
 MAX_SECONDS = int(env('MAX_SECONDS', '600'))
@@ -630,20 +629,37 @@ def save(key, audio, text):
 
 
 def answer_key(text):
-    return hashlib.sha256('\n'.join((TTS, VOICE, text)).encode()).hexdigest()[:16]
+    return hashlib.sha256('\n'.join(('canlı', MODEL, VOICE, PROMPT, text)).encode()).hexdigest()[:16]
 
 
 def speak(text):
-    """Mətni bir dəfə səsləndirir: 8 kHz L16, əvvəldəki və sondakı sükut kəsilmiş."""
-    body = {'contents': [{'parts': [{'text': text}]}], 'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
-        'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}}}}
-    req = urllib.request.Request('https://%s/v1beta/models/%s:generateContent' % (HOST, TTS), json.dumps(body).encode(),
-                                 {'x-goog-api-key': KEY, 'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        d = base64.b64decode(json.loads(r.read().decode())['candidates'][0]['content']['parts'][0]['inlineData']['data'])
-    if d[:4] == b'RIFF':
-        d = d[d.index(b'data') + 8:]
-    raw = Down24to8().feed(d)
+    """Mətni zənglərdə danışan canlı modelin öz səsi ilə bir dəfə səsləndirir: 8 kHz L16, əvvəldəki və sondakı sükut kəsilmiş.
+
+    Ayrıca səsləndirmə modeli işlədilmir: eyni ad daşısa da, onun səsi canlı cavabdan fərqlənir və zəng edən iki ayrı adam eşidir."""
+    ws, down, raw, end, done = WebSocket(HOST, PATH, [('x-goog-api-key', KEY)]), Down24to8(), bytearray(), time.monotonic() + 60, False
+    try:
+        ws.send({'setup': {
+            'model': 'models/' + MODEL,
+            'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
+                'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}},
+                **({'thinkingConfig': {'thinkingBudget': int(THINK)}} if THINK else {})},
+            'systemInstruction': {'parts': [{'text': PROMPT}]}}})
+        while not done:
+            if time.monotonic() > end:
+                raise ValueError('səsləndirmə vaxtında bitmədi')
+            select.select([ws], [], [], 0.5)
+            for m in ws.poll():
+                if 'setupComplete' in m:
+                    ws.send({'realtimeInput': {'text': 'Zəng edənə yalnız bu cümlələri olduğu kimi, mehriban və təbii səslə de və sus: «%s»' % text}})
+                c = m.get('serverContent') or {}
+                for p in (c.get('modelTurn') or {}).get('parts') or []:
+                    d = p.get('inlineData')
+                    if d and d.get('mimeType', '').startswith('audio/pcm'):
+                        raw += down.feed(base64.b64decode(d['data']))
+                done = done or bool(c.get('turnComplete'))
+    finally:
+        ws.close()
+    raw = bytes(raw)
     a = array('h')
     a.frombytes(raw)
     if SWAP:
