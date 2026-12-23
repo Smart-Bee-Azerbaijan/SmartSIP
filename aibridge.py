@@ -66,6 +66,15 @@ MOBILE = re.compile(r'^994(10|50|51|55|60|70|77|99)\d{7}$')     # yalnız yerli 
 LINK = re.compile(r'(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:/\S*)?', re.I)
 PROMPT = env('PROMPT', 'Sən ofisin telefon köməkçisisən. Azərbaycan dilində, nəzakətli və qısa danış: bir cavabda bir-iki '
                        'cümlə. Bilmədiyin şeyi uydurma, bilmədiyini de. Siyahı və simvol işlətmə, çünki cavabın səslə oxunur.')
+# Tələffüz qaydası hər operatorun təlimatına əlavə olunur: hazır yazılar da, canlı cavab da eyni qayda ilə səslənir
+SPEECH = env('SPEECH', 'Tələffüz. Azərbaycan dilində danışanda yalnız Azərbaycan ədəbi dilinin tələffüzü ilə, Bakıda doğulub böyümüş diktor kimi danış. '
+                       'Türkiyə türkcəsinin tələffüzü, vurğusu, intonasiyası və sözləri olmaz: «evet», «tamam», «teşekkürler», «lütfen», «şimdi», «araba» yox — '
+                       '«bəli», «yaxşı», «təşəkkür edirəm», «zəhmət olmasa», «indi», «maşın». Ləhcə, məhəlli söz və qısaldılmış danışıq forması işlətmə. '
+                       '«ə» səsini açıq və aydın de, «e» ilə qarışdırma; «x», «q», «ğ», «ı», «ö», «ü» səslərini Azərbaycan dilində olduğu kimi de. '
+                       'Vurğu, adətən, sözün son hecasına düşür; sual cümləsində səsi sonda qaldır. Tələsmə, sözlərin sonunu udma. '
+                       'Rəqəmləri, tarixi, saatı və məbləği Azərbaycan dilində sözlə de; telefon nömrəsini iki-iki, nömrə nişanını hərf-hərf və rəqəm-rəqəm de. '
+                       'Xarici adları və qısaltmaları Azərbaycanda deyildiyi kimi de.')
+PROMPT = (PROMPT + ' ' + SPEECH).strip()
 GREETING = env('GREETING', 'Zəng qoşuldu. Salam ver və necə kömək edə biləcəyini soruş.')
 FIRST = env('FIRST_MESSAGE', 'Salam! Sizə necə kömək edə bilərəm?')     # ElevenLabs: ilk cümlə, olduğu kimi səslənir
 
