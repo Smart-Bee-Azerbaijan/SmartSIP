@@ -325,9 +325,42 @@ def spell(name):
     return re.sub(r'(?<=[aeəıioöuüAEƏIİOÖUÜ])(?=[iİ])|(?<=[iİ])(?=[aeəıioöuü])', 'y', name)
 
 
-def address(who):
+BASIS = ('name', 'voice', 'caller')                    # etibarlılıq sırası: zəng edənin öz sözü səsdən, səs addan üstündür
+TITLE_RULE = (' «bəy» / «xanım» seçimi: əvvəl adın özündən müəyyən et (atasının adı, «oğlu» və ya «qızı» da kömək edir). Ad hər iki cinsdə işlənirsə, səsə qulaq as: '
+              'səs aydın kişi və ya qadın səsidirsə, ona görə seç; aydın deyilsə, titulsuz müraciət et və cinsini soruşma. Müəyyən edən kimi, elə həmin cavabda set_title çağır (zəng edən özünü «bəy» və ya «xanım» kimi təqdim etsə də: onun öz sözü səsdən və addan üstündür), sonra sualına cavab ver. '
+              'Yanlış titul demisənsə (zəng edən düzəldib və ya səs bunu aydın göstərir), cavaba bununla başla: «Üzr istəyirəm» və öz adı, düzgün titulu ilə, və set_title çağır. '
+              'Ad aydın kişi adıdırsa, səs isə aydın qadın səsidirsə (və ya əksinə), nömrədən başqa adam danışır: üzr istə, kiminlə danışdığını nəzakətlə soruş; '
+              'yalnız adı bazada yazılan adamın özüdürsə, set_title çağır.')
+
+
+def known_title(caller, name):
+    """Bu nömrədən bu adla zəng edən üçün əvvəl müəyyən edilmiş müraciət: «bəy», «xanım» və ya ''."""
+    d, first = re.sub(r'\D', '', caller)[-9:], (name.split() or [''])[0].lower()
+    r = rows('SELECT title, name FROM ai_titles WHERE phone=?', (d,)) if first else []
+    return r[0][0] if r and r[0][1] == first else ''
+
+
+def save_title(caller, name, title, basis):
+    """Müraciəti nömrəyə yazır. Zəif əsas güclünü dəyişmir: səs zəng edənin öz sözünü ləğv edə bilməz."""
+    d, first = re.sub(r'\D', '', caller)[-9:], (name.split() or [''])[0].lower()
+    if len(d) < 9 or not first or title not in ('bəy', 'xanım') or basis not in BASIS:
+        return False
+    try:
+        with closing(sqlite3.connect(DB, timeout=5)) as c, c:
+            old = c.execute('SELECT basis FROM ai_titles WHERE phone=? AND name=?', (d, first)).fetchone()
+            if old and BASIS.index(old[0]) > BASIS.index(basis):
+                return False
+            c.execute('INSERT OR REPLACE INTO ai_titles(phone, name, title, basis, updated) VALUES(?,?,?,?,?)',
+                      (d, first, title, basis, datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')))
+        return True
+    except sqlite3.Error as e:
+        log('müraciət forması yazılmadı: %s' % e)
+        return False
+
+
+def address(who, known=''):
     """Bazadakı ad və ya şirkətə görə (müraciət qaydası, ilk anonsun tapşırığı: tanınan zəng edənə salam adı ilə verilir). Bazada cins yazılmır:
-    «bəy» / «xanım» seçimini model adın özündən çıxarır və əmin deyilsə, titulsuz müraciət edir."""
+    known əvvəl müəyyən edilmiş tituldur; yoxdursa, model addan və səsdən müəyyən edir, əmin deyilsə, titulsuz müraciət edir."""
     if not isinstance(who, dict):
         return '', ''
     word = lambda v: ' '.join(str(v or '').replace('«', '"').replace('»', '"').split())[:80]
@@ -335,6 +368,11 @@ def address(who):
     title = ('Adın yalnız birinci sözünü (adı, soyadsız) işlət: kişi adıdırsa «bəy», qadın adıdırsa «xanım» əlavə et («Əli bəy», «Aysel xanım»). '
              'Adın kişi və ya qadın adı olduğuna əmin deyilsənsə, «bəy» və ya «xanım» demə: ad və soyadla müraciət et. Rusca danışırsa, '
              'adı ilə və «Вы» ilə müraciət et, «bəy» / «xanım» işlətmə.')
+    if known and name:
+        title = ('Ona həmişə «%s %s» kimi müraciət et (müəyyən edilib). Zəng edən bunu düzəltsə, cavaba «Üzr istəyirəm» və düzgün müraciətlə başla, set_title çağır. Rusca danışırsa, '
+                 'adı ilə və «Вы» ilə müraciət et, titul işlətmə.' % (spell(name.split()[0]), known))
+    elif name:
+        title += TITLE_RULE
     say_as = ' Ad belə tələffüz olunur: «%s» (yazıda bazadakı kimi qalır).' % spell(name) if spell(name) != name else ''
     tail = (' Adla yalnız ilk salamda müraciət et. Sonra cümlələrə adla başlama və adı təkrarlama: bütün zəngdə ən çox bir dəfə, yalnız səmimiyyət '
             'həqiqətən yerinə düşəndə (üzr istəyəndə, narahat müştərini sakitləşdirəndə, isti sağollaşanda) işlədə bilərsən. Nömrə ortaq ola bilər: zəng edən başqa adam olduğunu desə, '
@@ -348,6 +386,10 @@ def address(who):
                              '«Salam, buyurun, %s şirkətinin nümayəndəsi, sizi dinləyirəm.»' % (company, company))
     if not name:
         return '', ''
+    if known:
+        return ('Zəng edənin adı bazada var: «%s».%s %s%s' % (name, say_as, title, tail),
+                'Zəng qoşuldu. Yalnız bu cümləni olduğu kimi de və sus: «Salam %s %s, buyurun, sizi dinləyirəm.» «Salam» ilə ad arasında fasilə vermə: '
+                'bir nəfəsə, təbii və isti intonasiya ilə deyilir.' % (spell(name.split()[0]), known))
     return ('Zəng edənin adı bazada var: «%s». Ona adı ilə, hörmətlə müraciət et.%s %s%s' % (name, say_as, title, tail),
             'Zəng qoşuldu. Zəng edənin adı bazada var: «%s». Yalnız bir cümlə de və sus: «Salam Əli bəy, buyurun, sizi dinləyirəm.» — '
             '«Əli» yerinə zəng edənin adının birinci sözünü qoy; qadın adıdırsa «bəy» əvəzinə «xanım» de; adın kişi və ya qadın adı olduğuna '
@@ -356,20 +398,22 @@ def address(who):
 
 
 def crm_caller(caller, staff):
-    """Zəng edənin nömrəsi bazadadırsa, (təlimat sətri, ilk müraciətin tapşırığı); əməkdaş, gizli və qısa nömrə üçün baza soruşulmur."""
+    """Zəng edənin nömrəsi bazadadırsa, (təlimat sətri, ilk müraciətin tapşırığı, adı); əməkdaş, gizli və qısa nömrə üçün baza soruşulmur."""
     d = re.sub(r'\D', '', caller)
     if not CRM or d in staff or len(d) < 9:
-        return '', ''
+        return '', '', ''
     found = crm('caller', 2.5, phone=d) or {}
-    rule, hail = address(found.get('caller'))
+    who = found.get('caller') if isinstance(found.get('caller'), dict) else {}
+    person = ' '.join(str(who.get('name') or '').split())[:80]
+    rule, hail = address(who, known_title(d, person))
     lines = crm_lines(found) if found.get('found') else []
     if not lines:
-        return rule, hail
+        return rule, hail, person
     name = ' '.join(str(found.get('name') or '').split())[:80]
     return ((rule + '\n' if rule else '') + 'Zəng edənin nömrəsi müştəri bazasındadır (sifarişləri yalnız sənin üçün, özün birinci elan etmə)%s. Bu nömrəyə bağlı sifarişlər:\n%s\n'
             'Maşınının nə yerdə olduğunu soruşsa, nişanı soruşmadan bu məlumata əsasən cavab ver. Başqa maşın barədə soruşsa, check_vehicle çağır. '
             'Nömrə ortaq ola bilər: maşını adı ilə təsdiqlət («Hyundai Elantra barədə soruşursunuz?»).' % (
-                ': adı %s' % name if name and not rule else '', '\n'.join(lines))), hail
+                ': adı %s' % name if name and not rule else '', '\n'.join(lines))), hail, person
 
 
 def closed(now=None):
@@ -429,7 +473,7 @@ def instruction(exts, texts, answers, caller='', off=(), shelf=None, shut=''):
     return '\n\n'.join(out)
 
 
-def tools(exts, answers, shelf=None):
+def tools(exts, answers, shelf=None, named=False):
     lang = {'lang': 'Zəng edənin son cümləsinin dili: az, ru və ya en'}
 
     def fn(name, desc, props, need):
@@ -460,6 +504,12 @@ def tools(exts, answers, shelf=None):
                'olduğunu, hazır olub-olmadığını, nə vaxt təhvil veriləcəyini soruşanda çağırılır. Nişanı bilmirsənsə, əvvəl soruş.',
                {'plate': 'Dövlət nömrə nişanı, rəqəm və latın hərfləri ilə. Azərbaycan nişanı: iki rəqəm, iki hərf, üç rəqəm, məsələn 10-AA-100'}, ['plate'])
         del f['behavior']                               # model cavabı gözləyir: məlumat gəlməmiş danışmasın
+        out.append(f)
+    if named:
+        f = fn('set_title', 'Zəng edənə «bəy», yoxsa «xanım» deyiləcəyini nömrəsinə yazır, sonrakı zənglərdə də belə müraciət olunur. Səssiz işləyir: bu barədə heç nə demə.', {
+            'title': 'Düzgün müraciət', 'basis': 'Nəyə əsasən: caller — özü dedi və ya düzəltdi; voice — səsindən aydındır; name — adından aydındır'}, ['title', 'basis'])
+        f['parameters']['properties']['title']['enum'] = ['bəy', 'xanım']
+        f['parameters']['properties']['basis']['enum'] = list(BASIS)
         out.append(f)
     ready = [k for k, a in answers.items() if a['when']]
     if ready:
@@ -792,7 +842,8 @@ def recorder():
             if any(isinstance(t, Call) for t in threading.enumerate()):
                 break
             HAILS.pop(key, None)
-            said = 'Salam %s, buyurun, sizi dinləyirəm.' % re.search(r'«([^»]+)»', ask).group(1)     # cins modeldədir: mətndə titul yazılmır
+            said = re.search(r'«([^»]+)»', ask).group(1)
+            said = said if said.startswith('Salam') else 'Salam %s, buyurun, sizi dinləyirəm.' % said     # titulu model seçirsə, mətndə yazılmır
             try:
                 if not saved(key):
                     save(key, speak(said, ask), said)
@@ -858,6 +909,10 @@ class Call(threading.Thread):
         self.uid = '%s-%s' % (datetime.now(TZ).strftime('%Y%m%d%H%M%S'), os.urandom(6).hex())     # zəng jurnalında bu zəngin açarı
         self.logged, self.topic = None, ''              # zəng jurnala yazılıb (None: hələ cəhd olunmayıb); söhbətin mövzusu
         self.alerted = False                            # geri zəng istəyi əməkdaşa SMS ilə bildirilib
+        self.over = False                               # zəng bitib: gec qoşulan bağlantı dərhal bağlanır
+        self.nudged = self.turn_bytes = 0               # xatırlatma sayı; modelin bu növbədə dediyi səsin həcmi
+        self.late = []                                  # növbənin sonuna saxlanan alət cavabları
+        self.person = ''                                # zəng edənin müştəri bazasındakı adı: set_title yalnız onunla işləyir
         self.hail = ''                                  # tanınan zəng edən üçün ilk anonsun tapşırığı: «Salam, … bəy, buyurun, sizi dinləyirəm»
         self.finder = threading.Thread(target=self.find_channel, daemon=True)
 
@@ -885,6 +940,7 @@ class Call(threading.Thread):
             self.out.clear()
         if self.fresh:
             self.fresh = self.clip = self.spoke = False
+            self.turn_bytes = 0
 
     def play(self, key, lang, result):
         """Hazır yazını növbəyə qoyur; model danışmır. Yazı yoxdursa, cümləni modelin özü deyir."""
@@ -896,7 +952,7 @@ class Call(threading.Thread):
             return {'result': '%s İndi yalnız bunu zəng edənin dilində səslə de: «%s»' % (result, text or next((a[l] for l in LANGS if a.get(l)), '')),
                     'when': 'INTERRUPT'}
         self.out += hit[0]
-        self.clip = True
+        self.clip, self.heard_at = True, 0
         self.turn_over = True
         self.script.append('Operator: ' + text)
         log('zəng %d: yaddaşdan: %s (%s)' % (self.addr[1], key, lang))
@@ -957,6 +1013,8 @@ class Call(threading.Thread):
         if name == 'send_sms':
             return self.sms(text('phone', 40), text('text', 1000), a.get('lang'), 'whatsapp' if CRM_SEND and a.get('channel') == 'whatsapp' else 'sms')
         if name == 'play_answer' and a.get('id') in self.answers:
+            if self.turn_bytes > 40000:                 # 2,5 s-dən çox danışıb: cavabı özü deyib, yazı təkrar olardı
+                return {'result': 'Səsləndirilmədi: cavabı artıq özün demisən. Təkrar etmə.', 'silent': True}
             return self.play(a['id'], a.get('lang'), '')
         if name == 'transfer_call':
             e = re.sub(r'\D', '', text('extension', 10))
@@ -976,6 +1034,9 @@ class Call(threading.Thread):
             self.after = ('transfer', e, time.monotonic() + 10)
             self.turn_over = False
             return self.play('kocurme', a.get('lang'), 'Köçürülür.')
+        if name == 'set_title':
+            self.titled(a.get('title'), a.get('basis'))
+            return {'result': 'Qeyd olundu.', 'late': True}
         if name == 'end_call':
             if self.too_early():
                 log('zəng %d: vaxtından əvvəl bitirmə rədd edildi' % self.addr[1])
@@ -1043,6 +1104,32 @@ class Call(threading.Thread):
             return {'error': 'SMS göndərilmədi. Üzr istə və məlumatı səslə de.'}
         return self.play('sms', lang, 'SMS göndərildi.')
 
+    def titled(self, title, basis):
+        """Müraciəti yazır və düzgün salamı növbəti zəngə qədər səsləndirməyə qoyur."""
+        if self.person and save_title(self.caller, self.person, title, basis):
+            ask = address({'kind': 'person', 'name': self.person}, title)[1]
+            if self.hail and 'şirkətinin nümayəndəsi' not in self.hail:
+                HAILS[hail_key(ask)] = ask
+
+    def introduced(self, text):
+        """Zəng edən özünü «Şirin bəy» / «Şirin xanım» kimi təqdim edibsə, modelin aləti çağırmasını gözləmədən yazılır."""
+        first = re.escape((self.person.split() or [''])[0].lower())
+        m = re.search(r'\b%s\s+(bəy|xanım)' % first, text.lower()) if first else None
+        if m and not re.search(r'deyil|yox', text.lower()):
+            self.titled(m.group(1), 'caller')
+
+    def late_reply(self):
+        """set_title cavabı növbənin sonunda gedir: model danışıbsa, səssiz (təkrar etməsin), susubsa, cavab verməsi istənir."""
+        late, self.late = self.late, []
+        for one in late:
+            if self.spoke:
+                one['scheduling'] = 'SILENT'
+            else:
+                one['response'] = {'result': 'Qeyd olundu. Səhv titul deyilibsə, «Üzr istəyirəm» ilə başla. İndi zəng edənin son sözünə cavab ver.'}
+                one['scheduling'] = 'INTERRUPT'
+        if late:
+            self.ws.send({'toolResponse': {'functionResponses': late}})
+
     def too_early(self):
         """Salamdan dərhal sonra, zəng edən ən azı iki dəfə danışmamış və açıq imtina etməmiş: model səs-küyü sağollaşma sanıb."""
         said = [x for x in self.script if x.startswith('Zəng edən: ')] + ([self.heard] if self.heard.strip() else [])
@@ -1109,7 +1196,7 @@ class Call(threading.Thread):
             if CC_LOG and re.sub(r'\D', '', self.caller) not in staff_names():
                 threading.Thread(target=self.cc_open, daemon=True).start()
         if self.client is None:
-            self.client, self.hail = crm_caller(self.caller, staff_names())
+            self.client, self.hail, self.person = crm_caller(self.caller, staff_names())
 
     def cc_open(self):
         d = cc_post('identify', {'call_uid': self.uid, 'phone': self.caller, 'did': CC_DID})
@@ -1131,14 +1218,14 @@ class Call(threading.Thread):
         self.know = '\n'.join([text] + list(self.shelf.values())).lower()
         if self.said:
             text += '\n\nZəng başlayıb və sən artıq bunu demisən: «%s» Təkrar etmə, zəng edənin sözünə cavab ver.' % self.said
-        self.ws = WebSocket(HOST, PATH, [('x-goog-api-key', KEY)])
-        self.ws.send({'setup': {
+        ws = WebSocket(HOST, PATH, [('x-goog-api-key', KEY)], 4)
+        ws.send({'setup': {
             'model': 'models/' + MODEL,
             'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {
                 'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}},
                 **({'thinkingConfig': {'thinkingBudget': int(THINK)}} if THINK else {})},
             'systemInstruction': {'parts': [{'text': text}]},
-            'tools': tools(self.exts, self.answers, self.shelf),
+            'tools': tools(self.exts, self.answers, self.shelf, bool(self.person)),
             'realtimeInputConfig': {'automaticActivityDetection': {
                 'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW', 'silenceDurationMs': PAUSE_MS,
                 **({'endOfSpeechSensitivity': 'END_SENSITIVITY_' + END} if END else {})}},
@@ -1146,6 +1233,7 @@ class Call(threading.Thread):
             'sessionResumption': {'handle': self.handle} if self.handle else {},
             **({'outputAudioTranscription': {}, 'inputAudioTranscription': {}} if self.rec is not None or NOTES != '0' else {}),
         }})
+        return ws
 
     def send_mic(self):
         if not self.ready or len(self.mic) < 2:
@@ -1165,7 +1253,9 @@ class Call(threading.Thread):
                 self.ws.send({'realtimeInput': {'text': self.first}})
         c = m.get('serverContent') or {}
         if c.get('interrupted'):                        # zəng edən sözünü kəsdi: növbədəki səsi at
-            self.out.clear()
+            if self.answered or not (self.clip and self.fresh):      # ilk salam xətdəki səs-küyə görə yarımçıq qalmır
+                self.out.clear()
+            self.fresh = True
             self.rec = None                             # yarımçıq cümlə yadda saxlanmır
         for p in (c.get('modelTurn') or {}).get('parts') or []:
             d = p.get('inlineData')
@@ -1179,6 +1269,9 @@ class Call(threading.Thread):
                 self.new_turn()
                 self.spoke = True
                 audio = self.down.feed(base64.b64decode(d['data']))
+                if self.clip and not self.more:         # hazır yazı bu növbədə səslənib: model eyni cavabı təkrar deyir
+                    continue
+                self.turn_bytes += len(audio)
                 self.out += audio
                 if self.rec is not None:
                     self.rec += audio
@@ -1191,9 +1284,14 @@ class Call(threading.Thread):
         if h.get('resumable') and h.get('newHandle'):
             self.handle = h['newHandle']
         if c.get('turnComplete') or c.get('interrupted'):
+            if self.person and self.heard:
+                self.introduced(self.heard)
             self.script += ['%s: %s' % (w, ' '.join(t.split())) for w, t in (('Zəng edən', self.heard), ('Operator', self.told)) if t.strip()]
             self.heard = self.told = ''
         if c.get('turnComplete'):
+            if self.spoke or self.clip:
+                self.heard_at = 0
+            self.late_reply()
             self.fresh = True
             self.turn_over, self.more = not self.more, False
             if self.rec and self.key and self.rec_text.strip():
@@ -1206,11 +1304,16 @@ class Call(threading.Thread):
             for f in calls:
                 r = self.tool(f.get('name'), f.get('args') or {})
                 log('zəng %d: %s → %s' % (self.addr[1], f.get('name'), 'xəta' if 'error' in r else 'ok'))
+                late = r.pop('late', False)
                 one = {'id': f.get('id'), 'name': f.get('name'), 'response': r}
+                if late:
+                    self.late.append(one)
+                    continue
                 if not r.pop('plain', False):           # gözlənilən (bloklayan) alətin cavabında növbə sahəsi olmur
                     one['scheduling'] = 'SILENT' if r.pop('silent', False) else r.pop('when', 'WHEN_IDLE')
                 done.append(one)
-            self.ws.send({'toolResponse': {'functionResponses': done}})
+            if done:
+                self.ws.send({'toolResponse': {'functionResponses': done}})
         if 'goAway' in m:
             self.moving = True
         u = m.get('usageMetadata') or {}
@@ -1252,8 +1355,28 @@ class Call(threading.Thread):
     def alive(self):
         return time.monotonic() - self.last < IDLE
 
+    def dial(self, box):
+        """AI xidmətinə ayrı axında qoşulur: qoşulma ləngisə də, zəng edən salamı dərhal eşidir."""
+        try:
+            ws = self.connect()
+            if self.over:
+                ws.close()
+            else:
+                box.append(ws)
+        except Exception as e:
+            box.append(e)
+
+    def nudge(self):
+        """Zəng edən danışıb, amma cavab gəlməyib: xətt səssiz qalmasın."""
+        if (self.ready and self.ws and self.heard_at and not self.out and not self.after and self.nudged < 2
+                and time.monotonic() - max(self.heard_at, self.voiced) > 5):
+            self.nudged, self.heard_at = self.nudged + 1, 0
+            log('zəng %d: cavab gəlmədi, operatora xatırladıldı' % self.addr[1])
+            if self.service == 'Gemini':
+                self.ws.send({'realtimeInput': {'text': 'Zəng edən cavab gözləyir. Onun son sözünə indi cavab ver; başa düşməmisənsə, de: «Bağışlayın, yaxşı eşitmədim, təkrar edərsiniz?»'}})
+
     def talk(self):
-        fails, tick = 0, time.monotonic()
+        fails, tick, box, began = 0, time.monotonic(), None, 0
         while self.alive():
             if time.monotonic() - self.start_at > MAX_SECONDS:
                 return 'vaxt limiti'
@@ -1262,19 +1385,26 @@ class Call(threading.Thread):
                     self.first = self.opening()
                     tick = time.monotonic()
                 if self.ws is None and not self.after:
-                    self.connect()
-                    began = tick = time.monotonic()
+                    if box is None:
+                        box = []
+                        threading.Thread(target=self.dial, args=(box,), daemon=True).start()
+                    elif box:
+                        got, box = box[0], None
+                        if isinstance(got, Exception):
+                            raise got
+                        self.ws, began = got, time.monotonic()
                 wait = tick - time.monotonic()
                 if wait > 0:
                     select.select([self.ws], [], [], wait) if self.ws else time.sleep(wait)
                 for m in self.ws.poll() if self.ws else ():
                     self.on_message(m)
-                if not self.ready and time.monotonic() - began > 10:
+                if self.ws and not self.ready and time.monotonic() - began > 4:
                     raise WSClosed('setup cavabı gəlmədi')
-                if self.ready and time.monotonic() - began > 30:
+                if self.ws and self.ready and time.monotonic() - began > 30:
                     fails = 0
                 if self.ws:
                     self.send_mic()
+                    self.nudge()
                 if self.after and (self.said_all() or time.monotonic() > self.after[2]):
                     return self.finish()
                 if self.ws and self.moving and self.handle and not self.out:
@@ -1291,8 +1421,9 @@ class Call(threading.Thread):
                 log('zəng %d: %s bağlantısı: %s' % (self.addr[1], self.service, str(e).replace(AGENT or '\0', '***')))
                 if fails >= 3:
                     return self.service + ' xətası'
-                time.sleep(0.3 * fails)
-                tick = time.monotonic()
+                if not self.out:
+                    time.sleep(0.3 * fails)
+                    tick = time.monotonic()
                 continue
             now = time.monotonic()
             if now - tick > 0.5:                        # uzun fasilədən sonra paketləri yığın göndərmə
@@ -1320,6 +1451,7 @@ class Call(threading.Thread):
         except Exception as e:
             why = 'daxili xəta: %r' % e
         finally:
+            self.over = True
             if self.ws:
                 self.ws.close()
         log('zəng %d: bitdi (%s), %d s, token giriş/çıxış %d/%d%s' % (
@@ -1396,9 +1528,10 @@ class ElevenCall(Call):
                 first = {'az': 'Bağışlayın, səs kəsildi. Buyurun, davam edək.', 'ru': 'Извините, связь прервалась. Продолжайте, пожалуйста.',
                          'en': 'Sorry, the line dropped. Please go on.'}[language(self.history)]
             text += '\n\nZəng davam edir, yenidən salamlama. İndiyə qədərki söhbət:\n' + '\n'.join(self.history[-30:])
-        self.ws = WebSocket(ELEVEN, '/v1/convai/conversation?agent_id=' + urllib.parse.quote(AGENT), [])
-        self.ws.send({'type': 'conversation_initiation_client_data', 'conversation_config_override': {
+        ws = WebSocket(ELEVEN, '/v1/convai/conversation?agent_id=' + urllib.parse.quote(AGENT), [])
+        ws.send({'type': 'conversation_initiation_client_data', 'conversation_config_override': {
             'agent': {'first_message': first, 'prompt': {'prompt': text}}}})
+        return ws
 
     def send_mic(self):
         if not self.ready or len(self.mic) < 2:

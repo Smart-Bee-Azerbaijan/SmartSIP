@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.14.2'
+VERSION = '0.14.3'
 
 
 def env(name, default=None):
