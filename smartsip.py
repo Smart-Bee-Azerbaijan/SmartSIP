@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.14.0'
+VERSION = '0.14.1'
 
 
 def env(name, default=None):
@@ -109,7 +109,8 @@ def load_cdr():
                         st = datetime.strptime(r[9], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).astimezone(TZ)
                     except ValueError:
                         continue
-                    if r[3] == 'incoming':
+                    # Şəhər zəngi AI köməkçiyə ötürüləndə kontekst dəyişir: istiqamət kanaldan bilinir.
+                    if r[3] == 'incoming' or 'trunk' in r[5].lower():
                         d = 'in'
                     elif 'trunk' in r[8].lower() or 'trunk' in r[6].lower():
                         d = 'out'
@@ -119,7 +120,9 @@ def load_cdr():
                     last[r[1]] = last[r[2]] = start
                     rows.append({'src': r[1], 'dst': r[2], 'start': start,
                                  'dur': int(r[12] or 0), 'bill': int(r[13] or 0), 'disp': r[14],
-                                 'uid': r[16], 'dir': d})
+                                 'uid': r[16], 'dir': d,
+                                 # zəngin gəldiyi şəhər nömrəsi (gələn zəng qaydası userfield-ə yazır)
+                                 'did': r[17] if len(r) > 17 and re.fullmatch(r'\+?\d{5,15}', r[17]) else ''})
         except FileNotFoundError:
             pass
         rows.reverse()
@@ -168,7 +171,7 @@ def query_cdr(q):
         f = rec.get(r['uid']) if r['bill'] > 0 else None   # eyni zəngin cavabsız cəhd sətirlərinə yazı bağlanmır
         if only_rec and not f:
             continue
-        if text and text not in (r['src'] + ' ' + r['dst'] + ' ' + names.get(r['src'], '') + ' ' + names.get(r['dst'], '')).lower():
+        if text and text not in (r['src'] + ' ' + r['dst'] + ' ' + r['did'] + ' ' + names.get(r['src'], '') + ' ' + names.get(r['dst'], '')).lower():
             continue
         total += 1
         if total > offset and len(out) < limit:
@@ -1296,6 +1299,8 @@ def render_routing(c):
         for num in json.loads(r['numbers']):
             n_in += 1
             i += ['exten => %s,1,NoOp(%s ${CALLERID(num)} -> %s)' % (num, MARK_IN, '+'.join(dest))]
+            # zəng AI köməkçiyə və ya başqa nömrəyə ötürüləndə də tarixçədə hansı şəhər nömrəsinə gəldiyi qalır
+            i += [' same => n,Set(CDR(userfield)=${EXTEN})']
             # nömrə gizli gəlirsə, telefonda «Anonymous» əvəzinə zəngin hansı xəttə gəldiyi görünür
             i += [' same => n,ExecIf($["${TOLOWER(${CALLERID(num)})}" = "anonymous" | "${CALLERID(num)}" = ""]?Set(CALLERID(name)=Xett %s))' % num[-2:]]
             if dest[0] in AI_ALL:                   # zəngi AI köməkçi qarşılayır; yazını və köçürməni onun dialplanı edir
@@ -2275,6 +2280,7 @@ const DISP={'ANSWERED':['Cavablandı','ok'],'NO ANSWER':['Cavabsız','warn'],'BU
 const DIR={in:'Gələn',out:'Gedən',int:'Daxili'};
 const badge=(m,k)=>{const v=m[k]||[k,'off'];return `<span class="b ${v[1]}">${esc(v[0])}</span>`};
 const who=(n,name)=>esc(n)+(name?` <small>${esc(name)}</small>`:'');
+const to=r=>who(r.dst,r.dname)+(r.did&&r.did!==r.dst?` <small title="Zəng bu şəhər nömrəsinə gəlib">← ${esc(r.did)}</small>`:'');
 const ICON={home:'<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>',users:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.900 1.900 6.500 5.500"/><path d="M16 5a3.500 3.500 0 010 6.500M18.500 14.800c1.700.800 2.700 2.500 3 5.200"/>',link:'<path d="M10 14a4.500 4.500 0 006.400 0l3-3a4.500 4.500 0 00-6.400-6.400l-1 1"/><path d="M14 10a4.500 4.500 0 00-6.400 0l-3 3a4.500 4.500 0 006.400 6.400l1-1"/>',phone:'<path d="M5 3h4l2 5-2.500 1.500a11 11 0 006 6L16 13l5 2v4a2 2 0 01-2 2A16 16 0 013 5a2 2 0 012-2z"/>',pulse:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',list:'<path d="M8 6h13M8 12h13M8 18h13M3.500 6h.010M3.500 12h.010M3.500 18h.010"/>',bot:'<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M9 13v2M15 13v2M2 13v3M22 13v3"/>',route:'<circle cx="5" cy="6" r="2.500"/><circle cx="19" cy="18" r="2.500"/><path d="M7.500 6H15a3 3 0 010 6H9a3 3 0 000 6h7.500"/>'};
 const svg=k=>`<svg viewBox="0 0 24 24">${ICON[k]}</svg>`;
 const put=(q,h)=>{const e=$(q);if(e&&e._h!==h){e.innerHTML=h;e._h=h}};
@@ -2422,7 +2428,7 @@ const PAGES={
    if(tick%60===0)this.report();
   },
   async calls(){try{const d=await get('/api/cdr?limit=8');if(cur!=='dash')return;
-   $('#recent').innerHTML='<thead><tr><th>Vaxt</th><th>İstiqamət</th><th>Kimdən</th><th>Kimə</th><th>Nəticə</th><th>Danışıq</th></tr></thead><tbody>'+(d.rows.map(r=>`<tr><td class="num">${esc(r.start)}</td><td>${DIR[r.dir]}</td><td>${who(r.src,r.sname)}</td><td>${who(r.dst,r.dname)}</td><td>${badge(DISP,r.disp)}</td><td class="num">${dur(r.bill)}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">Hələ zəng yoxdur.</td></tr>')+'</tbody>'}catch(e){}},
+   $('#recent').innerHTML='<thead><tr><th>Vaxt</th><th>İstiqamət</th><th>Kimdən</th><th>Kimə</th><th>Nəticə</th><th>Danışıq</th></tr></thead><tbody>'+(d.rows.map(r=>`<tr><td class="num">${esc(r.start)}</td><td>${DIR[r.dir]}</td><td>${who(r.src,r.sname)}</td><td>${to(r)}</td><td>${badge(DISP,r.disp)}</td><td class="num">${dur(r.bill)}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">Hələ zəng yoxdur.</td></tr>')+'</tbody>'}catch(e){}},
   async today(){const t=new Date(),day=t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0');
    try{const a=await get('/api/cdr?limit=1&from='+day+'&to='+day),b=await get('/api/cdr?limit=1&disp=ANSWERED&from='+day+'&to='+day);if(cur!=='dash')return;
     $('#t-today').textContent=a.total;$('#t-today-s').textContent=a.total?b.total+' cavablandı':'zəng olmayıb'}catch(e){}}
@@ -2510,7 +2516,7 @@ const PAGES={
   async load(off){
    const p=new URLSearchParams(new FormData($('#f')));p.set('limit',100);p.set('offset',off);
    try{const d=await get('/api/cdr?'+p);if(cur!=='calls')return;
-    const h=d.rows.map(r=>`<tr><td class="num">${esc(r.start)}</td><td>${DIR[r.dir]}</td><td>${who(r.src,r.sname)}</td><td>${who(r.dst,r.dname)}</td><td>${badge(DISP,r.disp)}</td><td class="num">${dur(r.bill)}</td><td>${r.rec?`<audio controls preload="none" src="/rec/${encodeURIComponent(r.rec)}"></audio> <a href="/rec/${encodeURIComponent(r.rec)}?dl=1">yüklə</a>`:''}</td></tr>`).join('');
+    const h=d.rows.map(r=>`<tr><td class="num">${esc(r.start)}</td><td>${DIR[r.dir]}</td><td>${who(r.src,r.sname)}</td><td>${to(r)}</td><td>${badge(DISP,r.disp)}</td><td class="num">${dur(r.bill)}</td><td>${r.rec?`<audio controls preload="none" src="/rec/${encodeURIComponent(r.rec)}"></audio> <a href="/rec/${encodeURIComponent(r.rec)}?dl=1">yüklə</a>`:''}</td></tr>`).join('');
     if(off)$('#ct').insertAdjacentHTML('beforeend',h);else $('#ct').innerHTML=h||'<tr><td colspan="7" class="empty">Bu şərtlərə uyğun zəng yoxdur.</td></tr>';
     this.off=off+d.rows.length;$('#cn').textContent=d.total+' zəng';$('#cm').hidden=this.off>=d.total;
    }catch(e){$('#ct').innerHTML='<tr><td colspan="7" class="empty err">Yüklənmədi: '+esc(e.message)+'</td></tr>'}}
