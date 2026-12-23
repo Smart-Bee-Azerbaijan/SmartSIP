@@ -765,13 +765,20 @@ def note(rid, said, port):
         log('zəng %d: xülasə yazılmadı: %s' % (port, str(e)[:120]))
 
 
+HAILS = {}                                              # adla salam: {açar: tapşırıq}, recorder boş vaxtda səsləndirir
+
+
+def hail_key(ask):
+    return hashlib.sha256('\n'.join((MODEL, VOICE, PROMPT, ask)).encode()).hexdigest()[:16]
+
+
 def recorder():
     """Hazır cavabları zəng olmayan vaxt bir-bir səsləndirib saxlayır. Paneldə dəyişən cavab bir dəqiqəyə yenidən yazılır."""
     tries = collections.Counter()
     while True:
         # İlk anons da əvvəlcədən yazılır: yenidən başladıqdan sonrakı ilk zəng də gözləmədən, yaddaşdan başlayır
         for ask in (GREETING, HAIL_UNKNOWN) + ((HAIL_CLOSED,) if HOURS else ()):
-            said, key = re.findall(r'«([^»]+)»', ask), hashlib.sha256('\n'.join((MODEL, VOICE, PROMPT, ask)).encode()).hexdigest()[:16]
+            said, key = re.findall(r'«([^»]+)»', ask), hail_key(ask)
             if len(said) != 1 or saved(key) or tries[key] > 2 or any(isinstance(t, Call) for t in threading.enumerate()):
                 continue                                # cümləsi açıq yazılmayan anonsu model ilk zəngdə özü qurur
             try:
@@ -781,6 +788,18 @@ def recorder():
             except Exception as e:
                 tries[key] += 1
                 log('ilk anons səsləndirilmədi: %s' % str(e)[:80])
+        for key, ask in list(HAILS.items()):
+            if any(isinstance(t, Call) for t in threading.enumerate()):
+                break
+            HAILS.pop(key, None)
+            said = 'Salam %s, buyurun, sizi dinləyirəm.' % re.search(r'«([^»]+)»', ask).group(1)     # cins modeldədir: mətndə titul yazılmır
+            try:
+                if not saved(key):
+                    save(key, speak(said, ask), said)
+                    log('adla salam səsləndirildi')
+                    time.sleep(7)
+            except Exception as e:
+                log('adla salam səsləndirilmədi: %s' % str(e)[:80])
         for a in skills()[1].values():
             for text in (a[l] for l in LANGS if l in a):
                 key = answer_key(text)
@@ -845,7 +864,7 @@ class Call(threading.Thread):
     # Asterisk kanalları
     def find_channel(self):
         """RTP portuna görə bu zəngin kanallarını və zəng edənin nömrəsini tapır."""
-        for _ in range(5):
+        for _ in range(15):
             chans = [l.split('!') for l in asterisk('core show channels concise').splitlines() if l.count('!') > 7]
             for c in chans:
                 if not c[0].startswith('UnicastRTP/'):
@@ -858,7 +877,7 @@ class Call(threading.Thread):
                     var = dict(re.findall(r'^(SSFAIL|SSUNKNOWN)=(\d+)', asterisk('core show channel ' + self.peer), re.M))
                     self.failed, self.unknown = var.get('SSFAIL', ''), var.get('SSUNKNOWN', '')
                     return
-            time.sleep(0.3)
+            time.sleep(0.1)
 
     def new_turn(self):
         """Modelin yeni cavabı: əvvəlki hazır yazı hələ oxunursa, zəng edən onu kəsib."""
@@ -958,6 +977,10 @@ class Call(threading.Thread):
             self.turn_over = False
             return self.play('kocurme', a.get('lang'), 'Köçürülür.')
         if name == 'end_call':
+            if self.too_early():
+                log('zəng %d: vaxtından əvvəl bitirmə rədd edildi' % self.addr[1])
+                return {'error': 'Zəng bitirilmədi: zəng edən hələ sorğusunu deməyib, eşitdiyin xətdəki səs-küy ola bilər. Sağollaşma. Azərbaycan dilində '
+                                 'yalnız bunu de və gözlə: «Buyurun, sizi eşidirəm.»', 'when': 'INTERRUPT'}
             self.after = ('end', '', time.monotonic() + 8)
             self.turn_over = False
             if self.spoke:                              # model artıq özü sağollaşıb
@@ -1020,6 +1043,12 @@ class Call(threading.Thread):
             return {'error': 'SMS göndərilmədi. Üzr istə və məlumatı səslə de.'}
         return self.play('sms', lang, 'SMS göndərildi.')
 
+    def too_early(self):
+        """Salamdan dərhal sonra, zəng edən ən azı iki dəfə danışmamış və açıq imtina etməmiş: model səs-küyü sağollaşma sanıb."""
+        said = [x for x in self.script if x.startswith('Zəng edən: ')] + ([self.heard] if self.heard.strip() else [])
+        return (time.monotonic() - self.start_at < 15 and len(said) < 2
+                and not re.search(r'sağ ?ol|lazım|xeyr|yox|səhv|görüş|свидан|не надо|нет|ошиб', ' '.join(said).lower()))
+
     def finish(self):
         what, e, _ = self.after
         self.quiet = True
@@ -1059,8 +1088,12 @@ class Call(threading.Thread):
         else:
             self.lookup()                               # baza tez cavab verir; tanınan zəng edənə salam adı ilə verilir
             text = self.hail or text
-        self.key = hashlib.sha256('\n'.join((MODEL, VOICE, PROMPT, text)).encode()).hexdigest()[:16]
+        self.key = hail_key(text)
         hit = saved(self.key)
+        if not hit and text == self.hail and saved(hail_key(GREETING)):
+            HAILS[self.key] = text
+            text, self.key = GREETING, hail_key(GREETING)
+            hit = saved(self.key)
         if hit:
             self.out += hit[0]
             self.said, self.greeted, self.clip, self.fresh = hit[1], True, True, True
