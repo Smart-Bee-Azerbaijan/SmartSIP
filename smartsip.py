@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import push
 import sms
 
-VERSION = '0.14.1'
+VERSION = '0.14.2'
 
 
 def env(name, default=None):
@@ -54,6 +54,7 @@ AI_WELCOME = (env('AI_WELCOME') or '').strip()
 # Salam yazısından sonra daxili nömrənin yığılması neçə saniyə gözlənilir: uzun olsa, zəng edən boş sükut eşidir.
 AI_WELCOME_WAIT = max(1, min(int(env('AI_WELCOME_WAIT') or 2), 10))
 AI_RING = max(0, min(int(env('AI_RING') or 2), 10))     # cavabdan əvvəl zəng tonu, saniyə
+AI_RING_SKIP = set((env('AI_RING_SKIP') or '').replace(',', ' ').split())     # bu operator nömrələri zəng tonu gözləmədən dərhal cavab verir
 
 _lock = threading.Lock()
 _cache = {}
@@ -711,7 +712,7 @@ def render(rows):
         # L(): körpü dayansa belə xətt limitdən bir az sonra Asterisk tərəfindən bağlanır.
         # Əvvəl zəng tonu: səs birdən açılmasın, zəng edən xəttin getdiyini eşitsin.
         tone = [' same => n,Ringing()', ' same => n,Wait(%d)' % AI_RING] if AI_RING else []
-        d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT] + tone + [' same => n,Answer()']
+        d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % AI_EXT] + (tone if AI_EXT not in AI_RING_SKIP else []) + [' same => n,Answer()']
         if AI_WELCOME:
             d += [' same => n,Read(SSEXT,%s,3,,1,%d)' % (AI_WELCOME, AI_WELCOME_WAIT),
                   ' same => n,GotoIf($["${SSEXT}" = "" | "${SSEXT}" = "%s"]?ai)' % AI_EXT,
@@ -726,7 +727,7 @@ def render(rows):
                        ' same => n,Set(SSFAIL=${SSTO})', ' same => n,Goto(ask)', ' same => n(end),Hangup()'])
         d += talk(AI_PORT)
         for e, port in sorted(AI_EXTRA.items()):        # əlavə operator: öz körpüsü, salam səsi yoxdur
-            d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % e] + tone + [' same => n,Answer()'] + talk(port)
+            d += ['exten => %s,1,NoOp(SmartSIP AI: ${CALLERID(num)} -> ${EXTEN})' % e] + (tone if e not in AI_RING_SKIP else []) + [' same => n,Answer()'] + talk(port)
         # Heç bir qaydaya uyğun gəlməyən nömrə: AI salamlayır və nömrənin təyin edilmədiyini deyir.
         for pat in ('_X', '_X.'):
             d += ['exten => %s,1,NoOp(SmartSIP unknown: ${CALLERID(num)} -> ${EXTEN})' % pat] + tone + [' same => n,Answer()',
