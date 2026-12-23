@@ -175,6 +175,8 @@ sudo python3 /opt/smartsip/sms.py 0501234567 "Ofis nömrənizə zəng gəlib"
 
 **Call summaries and memory.** After each AI call a two-sentence summary (what the caller wanted, how it ended) is written to `ai_calls` and shown in the panel; the conversation itself is not stored. A caller who rings again within `SMARTSIP_AI_RECALL_DAYS` (default 14) is recognised by number and the operator sees the earlier summaries. Set `SMARTSIP_AI_SUMMARY_MODEL=0` to turn summaries off.
 
+**Callers by name.** On every operator line, a caller who says their name is addressed by first name with «bəy» or «xanım», chosen from the name, a clearly male or female voice, or the caller's own correction (the strongest). The name is kept per line and number (`ai_names`), the title in `ai_titles`, and the next call opens with a greeting by name. Set `SMARTSIP_AI_REMEMBER=0` on an outbound line, where the number may not belong to the person speaking: nothing is stored there.
+
 **Office hours.** With `SMARTSIP_AI_HOURS="1-5 10:00-18:00"` (1 = Monday) the operator stops transferring outside callers when the office is closed: it says so, answers what it can and takes a message. Staff extensions are always transferred.
 
 **Weekly summary.** With `SMARTSIP_REPORT_PHONE` set (and the SMS gateway configured), a one-message summary of the past week is sent on Monday morning.

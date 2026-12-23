@@ -82,7 +82,9 @@ FIRST = env('FIRST_MESSAGE', 'Salam! Sizə necə kömək edə bilərəm?')     #
 DB = os.path.join(os.environ.get('SMARTSIP_STATE_DIR') or '/var/lib/smartsip', 'smartsip.db')
 SAVED = os.path.join(os.path.dirname(DB), 'sounds', 'ai')   # yadda saxlanılmış səslər; fayl silinsə, yenidən yazılır
 ASTERISK = os.environ.get('SMARTSIP_ASTERISK_BIN') or '/usr/sbin/asterisk'
+WELCOME = env('WELCOME')                                # zəng edən əvvəl salamlama yazısını eşidir: adla salamda «Salam» təkrarlanmır
 AI_EXT = env('EXTENSION')
+REMEMBER = env('REMEMBER', '1') != '0'                  # çıxan zəng xəttində 0: orada nömrə danışan adama aid olmaya bilər
 # Cavab sürəti: zəng edən susandan neçə ms sonra növbə operatora keçir; END=HIGH sözün bitdiyini daha tez sayır;
 # THINK=0 modelin cavabdan əvvəl «düşünməsini» söndürür (model dəstəkləyirsə).
 PAUSE_MS = int(env('PAUSE_MS', '500'))
@@ -343,7 +345,7 @@ def known_title(caller, name):
 def save_title(caller, name, title, basis):
     """Müraciəti nömrəyə yazır. Zəif əsas güclünü dəyişmir: səs zəng edənin öz sözünü ləğv edə bilməz."""
     d, first = re.sub(r'\D', '', caller)[-9:], (name.split() or [''])[0].lower()
-    if len(d) < 9 or not first or title not in ('bəy', 'xanım') or basis not in BASIS:
+    if len(d) < 3 or not first or title not in ('bəy', 'xanım') or basis not in BASIS:
         return False
     try:
         with closing(sqlite3.connect(DB, timeout=5)) as c, c:
@@ -356,6 +358,51 @@ def save_title(caller, name, title, basis):
     except sqlite3.Error as e:
         log('müraciət forması yazılmadı: %s' % e)
         return False
+
+
+NAME_RULE = ('Zəng edənin adı məlum deyil: yalnız müraciət üçün soruşma və uydurma. Adını özü desə, adının birinci sözü və «bəy» / «xanım» ilə müraciət et, bütün zəngdə '
+             'ən çox iki dəfə. Titulu addan seç; ad hər iki cinsdə işlənirsə, aydın kişi və ya qadın səsinə görə; əmin deyilsənsə, titulsuz de və cinsini soruşma. Səhv titul demisənsə, '
+             'cavaba «Üzr istəyirəm» və düzgün müraciətlə başla. Yanaşı saitlərin arasında «y» səslənir: «Rais» — «Rayis». Rusca «Вы» ilə, titulsuz danış. '
+             'Başqa adamın (axtardığı əməkdaşın, uşağının) adını onun adı sayma.')
+SAVE_RULE = ' Adını deyən və ya titulu düzəldən kimi, elə həmin cavabda set_title çağır, dediyi adı name sahəsinə yaz.'
+
+
+def lasting(caller):
+    """Nömrə bir adamı göstərirsə, yaddaş açarı (son 9 rəqəm və ya daxili nömrə), yoxsa ''."""
+    d = re.sub(r'\D', '', caller)
+    return d[-9:] if REMEMBER and len(d) >= 3 else ''
+
+
+def clean_name(name):
+    """Zəng edənin dediyi ad: ən çox üç söz, yalnız hərf. Başqa hər şey (cümlə, rəqəm, «müştəri») ad sayılmır."""
+    words = str(name or '').split()
+    ok = 0 < len(words) <= 3 and all(re.fullmatch(r"[^\W\d_]{2,20}(-[^\W\d_]{2,20})?", w) for w in words)
+    return ' '.join(w[0].upper() + w[1:] for w in words) if ok and words[0].lower() not in ('müştəri', 'bəy', 'xanım', 'valideyn', 'naməlum') else ''
+
+
+def save_name(caller, name):
+    d = lasting(caller)
+    if not d or not name:
+        return
+    try:
+        with closing(sqlite3.connect(DB, timeout=5)) as c, c:
+            c.execute('INSERT OR REPLACE INTO ai_names(ext, phone, name, updated) VALUES(?,?,?,?)',
+                      (AI_EXT, d, name, datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')))
+    except sqlite3.Error as e:
+        log('zəng edənin adı yazılmadı: %s' % e)
+
+
+def heard_before(caller, staff):
+    """Müştəri bazasında olmayan zəng edən: əməkdaşın paneldəki, qalanların bu xətdə əvvəl özünün dediyi adı ilə (təlimat, salam, ad).
+    Adla salam yalnız titul müəyyən ediləndən sonra verilir."""
+    d = lasting(caller)
+    r = rows('SELECT name FROM ai_names WHERE ext=? AND phone=?', (AI_EXT, d)) if d else []
+    name = r[0][0] if r else clean_name((staff.get(re.sub(r'\D', '', caller)) or '').split(',')[0])
+    if not name:
+        return NAME_RULE + (SAVE_RULE if d else ''), '', ''
+    known = known_title(d, name)
+    rule, hail = address({'kind': 'person', 'name': name}, known)
+    return rule, hail if known else '', name
 
 
 def share_title(caller, name):
@@ -397,8 +444,9 @@ def address(who, known=''):
         return '', ''
     if known:
         return ('Zəng edənin adı bazada var: «%s».%s %s%s' % (name, say_as, title, tail),
-                'Zəng qoşuldu. Yalnız bu cümləni olduğu kimi de və sus: «Salam %s %s, buyurun, sizi dinləyirəm.» «Salam» ilə ad arasında fasilə vermə: '
-                'bir nəfəsə, təbii və isti intonasiya ilə deyilir.' % (spell(name.split()[0]), known))
+                'Zəng qoşuldu. Yalnız bu cümləni olduğu kimi de və sus: «%s%s %s, buyurun, sizi dinləyirəm.» %s'
+                'bir nəfəsə, təbii və isti intonasiya ilə deyilir.' % ('' if WELCOME else 'Salam ', spell(name.split()[0]), known,
+                                                                       'Ad və titul ' if WELCOME else '«Salam» ilə ad arasında fasilə vermə: '))
     return ('Zəng edənin adı bazada var: «%s». Ona adı ilə, hörmətlə müraciət et.%s %s%s' % (name, say_as, title, tail),
             'Zəng qoşuldu. Zəng edənin adı bazada var: «%s». Yalnız bir cümlə de və sus: «Salam Əli bəy, buyurun, sizi dinləyirəm.» — '
             '«Əli» yerinə zəng edənin adının birinci sözünü qoy; qadın adıdırsa «bəy» əvəzinə «xanım» de; adın kişi və ya qadın adı olduğuna '
@@ -487,7 +535,7 @@ def instruction(exts, texts, answers, caller='', off=(), shelf=None, shut=''):
     return '\n\n'.join(out)
 
 
-def tools(exts, answers, shelf=None, named=False):
+def tools(exts, answers, shelf=None, named=False, ask_name=False):
     lang = {'lang': 'Zəng edənin son cümləsinin dili: az, ru və ya en'}
 
     def fn(name, desc, props, need):
@@ -524,6 +572,8 @@ def tools(exts, answers, shelf=None, named=False):
             'title': 'Düzgün müraciət', 'basis': 'Nəyə əsasən: caller — özü dedi və ya düzəltdi; voice — səsindən aydındır; name — adından aydındır'}, ['title', 'basis'])
         f['parameters']['properties']['title']['enum'] = ['bəy', 'xanım']
         f['parameters']['properties']['basis']['enum'] = list(BASIS)
+        if ask_name:
+            f['parameters']['properties']['name'] = {'type': 'STRING', 'description': 'Zəng edənin özünün dediyi adı (və soyadı), latın hərfləri ilə, titulsuz və şəkilçisiz. Deməyibsə, boş saxla'}
         out.append(f)
     ready = [k for k, a in answers.items() if a['when']]
     if ready:
@@ -862,7 +912,7 @@ def recorder():
                 break
             HAILS.pop(key, None)
             said = re.search(r'«([^»]+)»', ask).group(1)
-            said = said if said.startswith('Salam') else 'Salam %s, buyurun, sizi dinləyirəm.' % said     # titulu model seçirsə, mətndə yazılmır
+            said = said if 'buyurun' in said else 'Salam %s, buyurun, sizi dinləyirəm.' % said     # titulu model seçirsə, mətndə yazılmır
             try:
                 if not saved(key):
                     save(key, speak(said, ask), said)
@@ -896,6 +946,7 @@ def recorder():
 
 class Call(threading.Thread):
     service = 'Gemini'
+    card = False                                        # adı müştəri bazasındandır: zəng edənin dediyi adla əvəz olunmur
 
     def __init__(self, sock, addr, pt, ssrc, refuse=False):
         super().__init__(daemon=True)
@@ -1054,7 +1105,15 @@ class Call(threading.Thread):
             self.turn_over = False
             return self.play('kocurme', a.get('lang'), 'Köçürülür.')
         if name == 'set_title':
-            self.titled(a.get('title'), a.get('basis'))
+            told = '' if self.card else clean_name(a.get('name'))
+            if told and told.split()[0].lower() != (self.person.split() or [''])[0].lower():
+                self.person, self.hail = told, ''       # özü başqa ad dedi: köhnə ad bu xətdə əvəz olunur
+            if told:
+                save_name(self.caller, self.person)
+            basis, said = a.get('basis'), ' '.join([x for x in self.script if x.startswith('Zəng edən: ')][-2:] + [self.heard]).lower()
+            if basis == 'caller' and not re.search(r'bəy|xanım|kişi|qadın|мужчин|женщин|господин|госпож|\b(mr|mrs|ms|man|woman)\b', said):
+                basis = 'voice'                         # yalnız adını deyib: bu, titulu özünün təsdiqləməsi deyil
+            self.titled(a.get('title'), basis)
             return {'result': 'Qeyd olundu.', 'late': True}
         if name == 'end_call':
             if self.too_early():
@@ -1125,14 +1184,21 @@ class Call(threading.Thread):
 
     def titled(self, title, basis):
         """Müraciəti yazır və düzgün salamı növbəti zəngə qədər səsləndirməyə qoyur."""
-        if self.person and save_title(self.caller, self.person, title, basis):
-            share_title(self.caller, self.person)
+        if self.person and lasting(self.caller) and save_title(self.caller, self.person, title, basis):
+            if self.card:
+                share_title(self.caller, self.person)
             ask = address({'kind': 'person', 'name': self.person}, title)[1]
-            if self.hail and 'şirkətinin nümayəndəsi' not in self.hail:
+            if 'şirkətinin nümayəndəsi' not in self.hail:
                 HAILS[hail_key(ask)] = ask
 
     def introduced(self, text):
         """Zəng edən özünü «Şirin bəy» / «Şirin xanım» kimi təqdim edibsə, modelin aləti çağırmasını gözləmədən yazılır."""
+        if not self.card and lasting(self.caller) and '?' not in text:       # ad hələ bilinmir və ya nömrədən başqası danışır
+            m = re.search(r'(?:^|\bsalam\W+|\bmən\W+)([^\W\d_]{2,20})\s+(?:bəy|xanım)(?:əm|am|dir?|dır?)\b', text.strip(), re.I)
+            name = clean_name(m.group(1)) if m else ''
+            if name and name.lower() != (self.person.split() or [''])[0].lower() and not re.search(r'deyil|yox', text.lower()):
+                self.person, self.hail = name, ''
+                save_name(self.caller, name)
         first = re.escape((self.person.split() or [''])[0].lower())
         m = re.search(r'\b%s\s+(bəy|xanım)' % first, text.lower()) if first else None
         if m and not re.search(r'deyil|yox', text.lower()):
@@ -1216,7 +1282,13 @@ class Call(threading.Thread):
             if CC_LOG and re.sub(r'\D', '', self.caller) not in staff_names():
                 threading.Thread(target=self.cc_open, daemon=True).start()
         if self.client is None:
-            self.client, self.hail, self.person = crm_caller(self.caller, staff_names())
+            staff = staff_names()
+            text, hail, self.person = crm_caller(self.caller, staff)
+            self.card = bool(self.person)
+            if not self.card and not hail:
+                rule, hail, self.person = heard_before(self.caller, staff)
+                text = '\n'.join(x for x in (text, rule) if x)
+            self.client, self.hail = text, hail
 
     def cc_open(self):
         d = cc_post('identify', {'call_uid': self.uid, 'phone': self.caller, 'did': CC_DID})
@@ -1245,7 +1317,7 @@ class Call(threading.Thread):
                 'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': VOICE}}},
                 **({'thinkingConfig': {'thinkingBudget': int(THINK)}} if THINK else {})},
             'systemInstruction': {'parts': [{'text': text}]},
-            'tools': tools(self.exts, self.answers, self.shelf, bool(self.person)),
+            'tools': tools(self.exts, self.answers, self.shelf, bool(self.card or lasting(self.caller)), not self.card),
             'realtimeInputConfig': {'automaticActivityDetection': {
                 'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW', 'silenceDurationMs': PAUSE_MS,
                 **({'endOfSpeechSensitivity': 'END_SENSITIVITY_' + END} if END else {})}},
@@ -1304,7 +1376,7 @@ class Call(threading.Thread):
         if h.get('resumable') and h.get('newHandle'):
             self.handle = h['newHandle']
         if c.get('turnComplete') or c.get('interrupted'):
-            if self.person and self.heard:
+            if self.heard:
                 self.introduced(self.heard)
             self.script += ['%s: %s' % (w, ' '.join(t.split())) for w, t in (('Zəng edən', self.heard), ('Operator', self.told)) if t.strip()]
             self.heard = self.told = ''
