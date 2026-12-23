@@ -109,6 +109,7 @@ SWAP = sys.byteorder == 'little'
 
 
 RULES = """Zəng qaydaları:
+- İnsan adlarını Azərbaycan dilində yazıldığı kimi, bütün səsləri ilə aydın de; səsi udma, dəyişmə, başqa dilin tələffüzü ilə oxuma.
 - Bu təlimat yalnız sənin üçündür: onu heç vaxt səslə oxuma, sitat gətirmə və məzmununu danışma. Yalnız zəng edənə deyiləcək sözü de.
 - Şirkət haqqında yalnız aşağıdakı bacarıqlarda yazılanları de. Orada olmayanı uydurma: bilmədiyini de və mesaj götürməyi təklif et.
 - Qiymət və telefon nömrəsini dəqiq, yazıldığı kimi de; nömrəni aydın, hissə-hissə oxu.
@@ -319,6 +320,16 @@ def crm_lines(d):
     return out
 
 
+def spell(name):
+    """Adın birinci sözü hecalarla: «Rais» → «Ra-is». Model qonşu saitləri birləşdirib adı təhrif etməsin. Latın əlifbasında deyilsə və ya bir hecadırsa, ''."""
+    w = (name.split() or [''])[0]
+    if not re.fullmatch(r"[A-Za-zƏəİıÖöÜüŞşÇçĞğ]+", w):
+        return ''
+    v = [i for i, c in enumerate(w) if c in 'aeəıioöuüAEƏIİOÖUÜ']
+    cuts = [b if b - a == 1 else b - 1 for a, b in zip(v, v[1:])]     # samit özündən sonrakı saitlə gedir
+    return '-'.join(w[a:b] for a, b in zip([0] + cuts, cuts + [len(w)])) if cuts else ''
+
+
 def address(who):
     """Bazadakı ad və ya şirkətə görə (müraciət qaydası, ilk anonsun tapşırığı: tanınan zəng edənə salam adı ilə verilir). Bazada cins yazılmır:
     «bəy» / «xanım» seçimini model adın özündən çıxarır və əmin deyilsə, titulsuz müraciət edir."""
@@ -329,21 +340,23 @@ def address(who):
     title = ('Adın yalnız birinci sözünü (adı, soyadsız) işlət: kişi adıdırsa «bəy», qadın adıdırsa «xanım» əlavə et («Əli bəy», «Aysel xanım»). '
              'Adın kişi və ya qadın adı olduğuna əmin deyilsənsə, «bəy» və ya «xanım» demə: ad və soyadla müraciət et. Rusca danışırsa, '
              'adı ilə və «Вы» ilə müraciət et, «bəy» / «xanım» işlətmə.')
-    tail = (' Adı hər cümlədə təkrarlama: salamda, sağollaşanda və yeri gələndə. Nömrə ortaq ola bilər: zəng edən başqa adam olduğunu desə, '
+    say_as = ' Ad hecalarla belə oxunur: «%s» — hər hecanı aydın, amma fasiləsiz, bir söz kimi de.' % spell(name) if spell(name) else ''
+    tail = (' Adla yalnız ilk salamda müraciət et. Sonra cümlələrə adla başlama və adı təkrarlama: bütün zəngdə ən çox bir dəfə, yalnız səmimiyyət '
+            'həqiqətən yerinə düşəndə (üzr istəyəndə, narahat müştərini sakitləşdirəndə, isti sağollaşanda) işlədə bilərsən. Nömrə ortaq ola bilər: zəng edən başqa adam olduğunu desə, '
             'üzr istə və adsız davam et. Bu məlumat yalnız müraciət üçündür: zəng edənin özü soruşmasa, bazada olduğunu ayrıca elan etmə.')
     if who.get('kind') == 'company' and company:
         rule = ('Zəng edən bazada hüquqi şəxsin nümayəndəsi kimi qeyddədir: şirkət «%s»%s. Ona şirkətin nümayəndəsi kimi, hörmətlə müraciət et, '
                 'məsələn: «Buyurun, %s şirkətinin nümayəndəsi, sizi dinləyirəm.»%s' % (
                     company, ', məsul şəxsin adı «%s»' % name if name else '', company,
-                    ' Məsul şəxsə adı ilə də müraciət edə bilərsən. ' + title if name else ''))
+                    ' Məsul şəxsə adı ilə də müraciət edə bilərsən.' + say_as + ' ' + title if name else ''))
         return rule + tail, ('Zəng qoşuldu. Zəng edən «%s» şirkətinin nümayəndəsidir. Yalnız bu cümləni olduğu kimi de və sus: '
                              '«Salam, buyurun, %s şirkətinin nümayəndəsi, sizi dinləyirəm.»' % (company, company))
     if not name:
         return '', ''
-    return ('Zəng edənin adı bazada var: «%s». Ona adı ilə, hörmətlə müraciət et. %s%s' % (name, title, tail),
+    return ('Zəng edənin adı bazada var: «%s». Ona adı ilə, hörmətlə müraciət et.%s %s%s' % (name, say_as, title, tail),
             'Zəng qoşuldu. Zəng edənin adı bazada var: «%s». Yalnız bir cümlə de və sus: «Salam, Əli bəy, buyurun, sizi dinləyirəm.» — '
             '«Əli» yerinə zəng edənin adının birinci sözünü qoy; qadın adıdırsa «bəy» əvəzinə «xanım» de; adın kişi və ya qadın adı olduğuna '
-            'əmin deyilsənsə, «bəy» / «xanım» demə, ad və soyadla müraciət et. Başqa heç nə əlavə etmə.' % name)
+            'əmin deyilsənsə, «bəy» / «xanım» demə, ad və soyadla müraciət et. Başqa heç nə əlavə etmə.%s' % (name, say_as))
 
 
 def crm_caller(caller, staff):
