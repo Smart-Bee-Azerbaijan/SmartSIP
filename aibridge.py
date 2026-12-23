@@ -56,7 +56,8 @@ RECALL_DAYS = int(env('RECALL_DAYS', '14'))        # eyni nömrənin əvvəlki z
 #   accepted_on, promised_on, delivered_on, repair: {total, done, current: [...], next}}]}
 CRM_URL = env('CRM_URL').rstrip('/')
 CRM_TOKEN = env('CRM_TOKEN')
-CRM = CRM_URL.startswith('https://') and bool(CRM_TOKEN)       # token şifrəsiz ünvana göndərilmir
+CRM = CRM_URL.startswith('https://') and bool(CRM_TOKEN)
+CRM_SEND = CRM and env('CRM_SEND', '0') == '1'      # SMS və WhatsApp bazanın öz kanalı ilə getsin (onun göndərən adı / nömrəsi)       # token şifrəsiz ünvana göndərilmir
 HOURS = env('HOURS')                               # ofisin iş vaxtı, məs. «1-5 10:00-18:00» (1 = bazar ertəsi); boşdursa, rejim yoxdur
 HOLIDAYS = set(re.findall(r'\d{2}\.\d{2}(?:\.\d{4})?', env('HOLIDAYS')))   # qeyri-iş günləri: «01.01, 20.01, 09.03.2027» (ilsiz yazılan hər il təkrarlanır)
 SMS_NOTICE = env('SMS_NOTICE', '1') != '0'         # mesaj yazılanda mobil nömrəyə «müraciətiniz qeydə alındı» SMS-i
@@ -107,6 +108,7 @@ RULES = """Zəng qaydaları:
 - Peşəkar operator kimi, axıcı və təbii templə danış: cümlənin ortasında və cümlələr arasında uzun fasilə vermə, sözləri uzatma, «ımm», «eee» kimi səslər çıxarma. Cavaba dərhal başla, sualı təkrar etmə.
 - Söhbət bitəndə və zəng edən sağollaşanda end_call çağır."""
 
+WA_RULE = """ Zəng edən WhatsApp-a göndərilməsini istəsə, send_sms-i channel=whatsapp ilə çağır; istəməyibsə, SMS göndər. WhatsApp alınmasa (nömrədə WhatsApp yoxdur və ya xəta), bunu de və SMS təklif et; özbaşına SMS-ə keçmə."""
 SMS_RULE = """- Zəng edən linkin və ya məlumatın SMS ilə göndərilməsini istəsə: mobil nömrəsini öyrən («bu nömrəyə» desə, «Zəng edən» sətrindəki nömrədir), nömrəni oxuyub təsdiqlət, sonra send_sms çağır. Özün təklif edə bilərsən, amma razılıq almadan göndərmə. Mətn qısa və aydın olsun (ən çox 300 işarə), zəng edənin dilində, yalnız bacarıqlarda yazılan məlumat və linklərlə; linki tam yaz (https://…), bacarıqlarda olmayan link göndərilmir. Alət uğurlu cavab verməyincə «göndərdim» demə; alınmasa, məlumatı səslə de. Bir zəngdə ən çox %d SMS.""" % SMS_CALL
 
 
@@ -254,6 +256,25 @@ def crm(path, timeout=4, **query):
         return None
 
 
+def crm_send(to, body, channel='sms'):
+    """Mesaj müştəri bazasının öz kanalı ilə gedir: SMS onun göndərən adından, WhatsApp onun nömrəsindən. (alındı, nömrəsi və ya səbəb)."""
+    try:
+        req = urllib.request.Request(CRM_URL + '/message', json.dumps({'phone': to, 'text': body, 'channel': channel}).encode(), {
+            'Authorization': 'Bearer ' + CRM_TOKEN, 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': 'SmartSIP'})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            d = json.loads(r.read(20000).decode('utf-8'))
+        if isinstance(d, dict) and d.get('sent') is True:
+            return True, '%s %s' % (channel, d.get('id') or '')
+        return False, '%s: %s' % (channel, ' '.join(str(d.get('reason') if isinstance(d, dict) else '?').split())[:120])
+    except (OSError, ValueError) as e:
+        return False, '%s: baza cavab vermədi: %s' % (channel, type(e).__name__)
+
+
+def can_text():
+    """Zəng edənə mesaj göndərmək mümkündür: müştəri bazasının kanalı və ya öz SMS şlüzümüz."""
+    return CRM_SEND or sms.ready()
+
+
 def crm_lines(d):
     """Bazadakı sifarişlər operator üçün sətir-sətir. Bazadan gələn mətn təlimat deyil, məlumatdır: qısaldılır və bir sətrə salınır."""
     word = lambda v: ' '.join(str(v or '').split())[:80]
@@ -325,7 +346,7 @@ def recall(caller):
 def instruction(exts, texts, answers, caller='', off=(), shelf=None, shut=''):
     """Hər zəngdə yenidən yığılır: paneldəki dəyişiklik növbəti zəngdə işləyir."""
     n = datetime.now(TZ)        # model tarixi özü bilmir
-    out = [PROMPT, RULES + ('\n' + SMS_RULE if sms.ready() else ''), 'Zəngin başladığı vaxt: %s, %s.' % (n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])]
+    out = [PROMPT, RULES + ('\n' + SMS_RULE + (WA_RULE if CRM_SEND else '') if can_text() else ''), 'Zəngin başladığı vaxt: %s, %s.' % (n.strftime('%d.%m.%Y %H:%M'), DAYS[n.weekday()])]
     if caller:
         out.append(caller)
     if shut:
@@ -363,9 +384,13 @@ def tools(exts, answers, shelf=None):
     out = [fn('take_message', 'Zəng edənin mesajını ofis üçün yadda saxlayır. Təsdiq cümləsini səs yazısı deyir, özün demə.', {
                'name': 'Zəng edənin adı', 'phone': 'Geri zəng üçün nömrə', 'message': 'Mesajın qısa məzmunu. Söhbət hansı dildə olsa da, azərbaycanca yazılır'}, ['message']),
            fn('end_call', 'Zəngi bitirir. Sağollaşma cümləsini səs yazısı deyir, özün demə.', {}, [])]
-    if sms.ready():
-        out.append(fn('send_sms', 'Zəng edənin istədiyi linki və ya qısa məlumatı onun mobil nömrəsinə SMS ilə göndərir. Təsdiq cümləsini səs yazısı deyir, özün demə.', {
-            'phone': 'SMS göndəriləcək mobil nömrə; zəng edənin öz nömrəsidirsə, boş saxla', 'text': 'SMS-in mətni, ən çox %d işarə' % SMS_MAX}, ['text']))
+    if can_text():
+        f = fn('send_sms', 'Zəng edənin istədiyi linki və ya qısa məlumatı onun mobil nömrəsinə SMS ilə göndərir. Təsdiq cümləsini səs yazısı deyir, özün demə.', {
+            'phone': 'SMS göndəriləcək mobil nömrə; zəng edənin öz nömrəsidirsə, boş saxla', 'text': 'SMS-in mətni, ən çox %d işarə' % SMS_MAX}, ['text'])
+        if CRM_SEND:
+            f['description'] = 'Zəng edənin istədiyi linki və ya qısa məlumatı onun mobil nömrəsinə SMS və ya WhatsApp ilə göndərir. Uğurlu cavabdan sonra göndərildiyini bir cümlə ilə de.'
+            f['parameters']['properties']['channel'] = {'type': 'string', 'enum': ['sms', 'whatsapp'], 'description': 'Zəng edən WhatsApp istəyibsə whatsapp, yoxsa sms'}
+        out.append(f)
     if exts:
         out.append(fn('transfer_call', 'Zəngi əməkdaşın daxili nömrəsinə köçürür. «Birləşdirirəm» cümləsini səs yazısı deyir, özün demə.', {'extension': 'Daxili nömrə, siyahıdan'}, ['extension']))
     if shelf:
@@ -774,7 +799,7 @@ class Call(threading.Thread):
                 log('zəng %d: mesaj yazılmadı: %s' % (self.addr[1], e))
                 return {'error': 'Mesaj yadda saxlanmadı. Üzr istə və sonra zəng etməsini xahiş et.'}
             to = sms.msisdn(phone)
-            if SMS_NOTICE and sms.ready() and MOBILE.match(to) and self.sms_room(to):
+            if SMS_NOTICE and can_text() and MOBILE.match(to) and self.sms_room(to):
                 self.sms_go(to, NOTICE.get(a.get('lang')) or NOTICE['az'])
             return self.play('mesaj', a.get('lang'), 'Mesaj yadda saxlanıldı.')
         if name == 'open_skill':
@@ -800,7 +825,7 @@ class Call(threading.Thread):
             return {'result': 'Bazadakı məlumat:\n%s\nBunu zəng edənə qısa və öz sözlərinlə de: maşın, vəziyyət, hansı mərhələdədir, söz verilən tarix. '
                               'Bazada qiymət və ödəniş məlumatı yoxdur: soruşsa, bunu de.' % '\n'.join(lines), 'plain': True}
         if name == 'send_sms':
-            return self.sms(text('phone', 40), text('text', 1000), a.get('lang'))
+            return self.sms(text('phone', 40), text('text', 1000), a.get('lang'), 'whatsapp' if CRM_SEND and a.get('channel') == 'whatsapp' else 'sms')
         if name == 'play_answer' and a.get('id') in self.answers:
             return self.play(a['id'], a.get('lang'), '')
         if name == 'transfer_call':
@@ -833,29 +858,29 @@ class Call(threading.Thread):
         n = rows("SELECT COALESCE(SUM(phone='%s'), 0), COUNT(*) FROM ai_sms WHERE ok=1 AND at LIKE '%s%%'" % (to, datetime.now(TZ).strftime('%Y-%m-%d')))
         return bool(n) and n[0][0] < SMS_NUMBER and n[0][1] < SMS_DAY
 
-    def sms_go(self, to, body, wait=0):
+    def sms_go(self, to, body, wait=0, channel='sms'):
         """SMS-i arxa planda göndərir və ai_sms-ə yazır. wait saniyə ərzində cavab gəlsə, nəticə siyahıdadır."""
         res = []
 
         def go():
-            res.append(sms.send(to, body))
+            res.append(crm_send(to, body, channel) if CRM_SEND else sms.send(to, body))
             try:
                 with closing(sqlite3.connect(DB, timeout=5)) as c, c:
                     c.execute('INSERT INTO ai_sms(at, caller, phone, body, ok, info) VALUES(?,?,?,?,?,?)', (
                         datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S'), self.caller, to, body, int(res[0][0]), res[0][1]))
             except sqlite3.Error as e:
                 log('zəng %d: SMS qeydi yazılmadı: %s' % (self.addr[1], e))
-            log('zəng %d: SMS → %s***%s: %s' % (self.addr[1], to[:5], to[-2:], 'getdi' if res[0][0] else res[0][1]))
+            log('zəng %d: %s → %s***%s: %s' % (self.addr[1], 'WhatsApp' if channel == 'whatsapp' else 'SMS', to[:5], to[-2:], 'getdi' if res[0][0] else res[0][1]))
         th = threading.Thread(target=go, daemon=True)
         th.start()
         if wait:
             th.join(wait)
         return res
 
-    def sms(self, phone, body, lang):
+    def sms(self, phone, body, lang, channel='sms'):
         """Zəng edənin istədiyi SMS. Nömrə yerli mobil olmalı, link bacarıqlarda yazılmalı, say həddi keçilməməlidir."""
         to = sms.msisdn(phone or self.caller)
-        if not sms.ready():
+        if not can_text():
             return {'error': 'SMS göndərmək hazırda mümkün deyil. Məlumatı səslə de.'}
         if not MOBILE.match(to):
             return {'error': 'SMS göndərilmədi: mobil nömrə lazımdır. Nömrəni kodu ilə, tam deməsini xahiş et və təkrar edib təsdiqlət.'}
@@ -869,6 +894,13 @@ class Call(threading.Thread):
         if not self.sms_room(to):
             return {'error': 'SMS göndərilmədi: bu gün üçün hədd dolub. Bunu de və məlumatı səslə de.'}
         self.sent += 1
+        if channel == 'whatsapp':                       # WhatsApp-da nəticə gözlənilir: cavabsız «göndərdim» deyilmir
+            res = self.sms_go(to, body, 6, channel)
+            if not res or not res[0][0]:
+                self.sent -= 1
+                return {'error': 'WhatsApp mesajının getdiyi təsdiqlənmədi (nömrədə WhatsApp olmaya bilər). «Göndərdim» demə: bunu de və SMS ilə göndərməyi təklif et.'}
+            self.more = True
+            return {'result': 'WhatsApp mesajı göndərildi. İndi yalnız bunu zəng edənin dilində bir cümlə ilə de.', 'when': 'INTERRUPT'}
         res = self.sms_go(to, body, 2.5)                # şlüz adətən dərhal cavab verir; gecikərsə, zəng gözləmir
         if res and not res[0][0]:
             self.sent -= 1
