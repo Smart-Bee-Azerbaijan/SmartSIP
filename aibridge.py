@@ -50,6 +50,13 @@ SMS_DAY = int(env('SMS_PER_DAY', '50'))
 SMS_MAX = 300
 NOTES = env('SUMMARY_MODEL', 'gemini-flash-lite-latest')    # zəng bitəndə söhbətdən iki cümləlik xülasə yazır; '0': yazılmır
 RECALL_DAYS = int(env('RECALL_DAYS', '14'))        # eyni nömrənin əvvəlki zənglərinin xülasəsi operatora neçə gün göstərilir; 0: göstərilmir
+# Müştəri bazası (CRM): operator zəng edəni nömrəsindən tanıyır və avtomobilin vəziyyətini dövlət nömrə nişanına görə yoxlayır.
+# CRM_URL-in altında iki ünvan olmalıdır, ikisi də «Authorization: Bearer CRM_TOKEN» ilə:
+#   GET /caller?phone=…  və  GET /vehicle?plate=…  →  {found, name, orders: [{number, vehicle, plate, status, open,
+#   accepted_on, promised_on, delivered_on, repair: {total, done, current: [...], next}}]}
+CRM_URL = env('CRM_URL').rstrip('/')
+CRM_TOKEN = env('CRM_TOKEN')
+CRM = CRM_URL.startswith('https://') and bool(CRM_TOKEN)       # token şifrəsiz ünvana göndərilmir
 HOURS = env('HOURS')                               # ofisin iş vaxtı, məs. «1-5 10:00-18:00» (1 = bazar ertəsi); boşdursa, rejim yoxdur
 HOLIDAYS = set(re.findall(r'\d{2}\.\d{2}(?:\.\d{4})?', env('HOLIDAYS')))   # qeyri-iş günləri: «01.01, 20.01, 09.03.2027» (ilsiz yazılan hər il təkrarlanır)
 SMS_NOTICE = env('SMS_NOTICE', '1') != '0'         # mesaj yazılanda mobil nömrəyə «müraciətiniz qeydə alındı» SMS-i
@@ -232,6 +239,61 @@ def who(caller, staff):
     return 'Zəng edən: nömrəsi görünmür. Geri zəng lazımdırsa, nömrəsini soruş; «bu nömrəyə» desə, nömrənin görünmədiyini de.'
 
 
+def crm(path, timeout=4, **query):
+    """Müştəri bazasının cavabı (dict); cavab gəlməsə və ya gözlənilməz olsa, None."""
+    if not CRM:
+        return None
+    try:
+        req = urllib.request.Request('%s/%s?%s' % (CRM_URL, path, urllib.parse.urlencode(query)), headers={
+            'Authorization': 'Bearer ' + CRM_TOKEN, 'Accept': 'application/json', 'User-Agent': 'SmartSIP'})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read(200000).decode('utf-8'))
+        return d if isinstance(d, dict) and isinstance(d.get('orders', []), list) else None
+    except (OSError, ValueError) as e:
+        log('müştəri bazası cavab vermədi: %s' % e)
+        return None
+
+
+def crm_lines(d):
+    """Bazadakı sifarişlər operator üçün sətir-sətir. Bazadan gələn mətn təlimat deyil, məlumatdır: qısaldılır və bir sətrə salınır."""
+    word = lambda v: ' '.join(str(v or '').split())[:80]
+    day = lambda v: '.'.join(reversed(str(v).split('-'))) if re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(v or '')) else ''
+    out = []
+    for o in [o for o in d.get('orders') or [] if isinstance(o, dict)][:6]:
+        p = ['%s%s' % (word(o.get('vehicle')) or 'avtomobil', ', nişan %s' % word(o['plate']) if o.get('plate') else ''),
+             'vəziyyət: %s' % (word(o.get('status')) or 'bilinmir')]
+        if day(o.get('accepted_on')):
+            p.append('qəbul tarixi %s' % day(o['accepted_on']))
+        if o.get('open'):
+            if day(o.get('promised_on')):
+                p.append('söz verilən təhvil tarixi %s' % day(o['promised_on']))
+            r = o.get('repair') if isinstance(o.get('repair'), dict) else None
+            if r and type(r.get('total')) is int and r['total'] > 0 and type(r.get('done', 0)) is int:
+                now = ', '.join(word(x) for x in (r.get('current') or [])[:4] if x)
+                p.append('təmir mərhələləri: %s-dən %s-i bitib%s%s' % (r['total'], r.get('done', 0), ', hazırda: %s' % now if now else '',
+                                                                     ', növbədə: %s' % word(r['next']) if r.get('next') else ''))
+        elif day(o.get('delivered_on')):
+            p.append('təhvil verilib %s' % day(o['delivered_on']))
+        out.append('- Sifariş %s (%s): %s.' % (word(o.get('number')), 'cari' if o.get('open') else 'bağlanıb', '; '.join(p)))
+    return out
+
+
+def crm_caller(caller, staff):
+    """Zəng edənin nömrəsi bazadadırsa, təlimat sətri; əməkdaş, gizli və qısa nömrə üçün baza soruşulmur."""
+    d = re.sub(r'\D', '', caller)
+    if not CRM or d in staff or len(d) < 9:
+        return ''
+    found = crm('caller', 2.5, phone=d) or {}
+    lines = crm_lines(found) if found.get('found') else []
+    if not lines:
+        return ''
+    name = ' '.join(str(found.get('name') or '').split())[:80]
+    return ('Zəng edənin nömrəsi müştəri bazasındadır (yalnız sənin üçün, özün birinci elan etmə)%s. Bu nömrəyə bağlı sifarişlər:\n%s\n'
+            'Maşınının nə yerdə olduğunu soruşsa, nişanı soruşmadan bu məlumata əsasən cavab ver. Başqa maşın barədə soruşsa, check_vehicle çağır. '
+            'Nömrə ortaq ola bilər: maşını adı ilə təsdiqlət («Hyundai Elantra barədə soruşursunuz?»).' % (
+                ': adı %s' % name if name else '', '\n'.join(lines)))
+
+
 def closed(now=None):
     """Ofis indi bağlıdırsa, iş vaxtının mətni; açıqdırsa və ya iş vaxtı yazılmayıbsa, ''."""
     m = re.fullmatch(r'\s*([1-7])\s*-\s*([1-7])\s+(\d{1,2}):?(\d{2})?\s*-\s*(\d{1,2}):?(\d{2})?\s*', HOURS)
@@ -310,6 +372,12 @@ def tools(exts, answers, shelf=None):
         f = fn('open_skill', 'Bilik bölməsinin tam mətnini gətirir. Bölmənin mövzusuna aid sualda cavabdan əvvəl çağırılır.', {'name': 'Bölmənin adı'}, ['name'])
         f['parameters']['properties']['name']['enum'] = list(shelf)
         del f['behavior']                               # model cavabı gözləyir: mətn gəlməmiş danışmasın
+        out.append(f)
+    if CRM:
+        f = fn('check_vehicle', 'Avtomobilin təmir vəziyyətini və mərhələsini dövlət nömrə nişanına görə bazadan gətirir. Zəng edən maşınının nə yerdə '
+               'olduğunu, hazır olub-olmadığını, nə vaxt təhvil veriləcəyini soruşanda çağırılır. Nişanı bilmirsənsə, əvvəl soruş.',
+               {'plate': 'Dövlət nömrə nişanı, rəqəm və latın hərfləri ilə. Azərbaycan nişanı: iki rəqəm, iki hərf, üç rəqəm, məsələn 10-AA-100'}, ['plate'])
+        del f['behavior']                               # model cavabı gözləyir: məlumat gəlməmiş danışmasın
         out.append(f)
     ready = [k for k, a in answers.items() if a['when']]
     if ready:
@@ -643,6 +711,7 @@ class Call(threading.Thread):
         self.more = False                               # alətdən sonra modelin özü də danışacaq
         self.key, self.rec, self.rec_text = '', None, ''
         self.voiced = 0.0                               # zəng edənə son səs paketinin vaxtı
+        self.client = None                              # müştəri bazasından zəng edən haqqında sətir; None: hələ soruşulmayıb
         self.finder = threading.Thread(target=self.find_channel, daemon=True)
 
     # Asterisk kanalları
@@ -717,6 +786,19 @@ class Call(threading.Thread):
             self.opened.add(a['name'])
             self.more = True
             return {'result': '# Bacarıq: %s\n%s\n\nİndi zəng edənin sualına bu mətnə əsasən cavab ver.' % (a['name'], body), 'plain': True}
+        if name == 'check_vehicle' and CRM:
+            plate = re.sub(r'[^A-Z0-9]', '', text('plate', 30).upper())
+            self.script.append('[operator bazada nişanı yoxladı: %s]' % plate)
+            found = crm('vehicle', plate=plate) if len(plate) >= 5 else {}
+            if found is None:
+                return {'error': 'Baza hazırda cavab vermir. Üzr istə və mesaj götürməyi təklif et.', 'plain': True}
+            lines = crm_lines(found) if found.get('found') else []
+            self.more = True
+            if not lines:
+                return {'result': '«%s» nişanlı avtomobil bazada tapılmadı. Nişanı rəqəm-rəqəm, hərf-hərf təkrar etməsini xahiş et və yenidən yoxla; '
+                                  'yenə tapılmasa, bunu de və mesaj götürməyi təklif et.' % plate, 'plain': True}
+            return {'result': 'Bazadakı məlumat:\n%s\nBunu zəng edənə qısa və öz sözlərinlə de: maşın, vəziyyət, hansı mərhələdədir, söz verilən tarix. '
+                              'Bazada qiymət və ödəniş məlumatı yoxdur: soruşsa, bunu de.' % '\n'.join(lines), 'plain': True}
         if name == 'send_sms':
             return self.sms(text('phone', 40), text('text', 1000), a.get('lang'))
         if name == 'play_answer' and a.get('id') in self.answers:
@@ -850,7 +932,9 @@ class Call(threading.Thread):
         self.load_staff()
         texts, self.answers, self.shelf = split_ready(*skills(self.opened))
         self.shut = '' if re.sub(r'\D', '', self.caller) in self.staff else closed()      # əməkdaş istənilən vaxt köçürülür
-        text = instruction(self.exts, texts, self.answers, '\n\n'.join(x for x in (who(self.caller, self.staff), recall(self.caller)) if x),
+        if self.client is None:                         # bir zəngdə bir dəfə: bağlantı yenilənəndə baza təkrar soruşulmur
+            self.client = crm_caller(self.caller, self.staff)
+        text = instruction(self.exts, texts, self.answers, '\n\n'.join(x for x in (who(self.caller, self.staff), self.client, recall(self.caller)) if x),
                            offline(self.exts), self.shelf, self.shut)
         self.know = '\n'.join([text] + list(self.shelf.values())).lower()
         if self.said:
