@@ -61,6 +61,7 @@ CC_DID = ''.join(x for x in env('CRM_DID', '') if x.isdigit())    # bu operatoru
 CRM_SEND = CRM and env('CRM_SEND', '0') == '1'      # SMS və WhatsApp bazanın öz kanalı ilə getsin (onun göndərən adı / nömrəsi)       # token şifrəsiz ünvana göndərilmir
 HOURS = env('HOURS')                               # ofisin iş vaxtı, məs. «1-5 10:00-18:00» (1 = bazar ertəsi); boşdursa, rejim yoxdur
 HOLIDAYS = set(re.findall(r'\d{2}\.\d{2}(?:\.\d{4})?', env('HOLIDAYS')))   # qeyri-iş günləri: «01.01, 20.01, 09.03.2027» (ilsiz yazılan hər il təkrarlanır)
+STAFF_SMS = ''.join(x for x in env('STAFF_SMS') if x.isdigit())     # geri zəng istəyi bu əməkdaşın mobil nömrəsinə SMS ilə də bildirilir
 SMS_NOTICE = env('SMS_NOTICE', '1') != '0'         # mesaj yazılanda mobil nömrəyə «müraciətiniz qeydə alındı» SMS-i
 MOBILE = re.compile(r'^994(10|50|51|55|60|70|77|99)\d{7}$')     # yalnız yerli mobil nömrə: xaricə və şəhər nömrəsinə SMS getmir
 LINK = re.compile(r'(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:/\S*)?', re.I)
@@ -278,6 +279,15 @@ def crm_send(to, body, channel='sms'):
         return False, '%s: %s' % (channel, ' '.join(str(d.get('reason') if isinstance(d, dict) else '?').split())[:120])
     except (OSError, ValueError) as e:
         return False, '%s: baza cavab vermədi: %s' % (channel, type(e).__name__)
+
+
+PLAIN = str.maketrans('əƏıİöÖüÜşŞçÇğĞ', 'eEiIoOuUsScCgG')
+
+
+def staff_text(name, phone, body):
+    """Əməkdaşa gedən bildiriş: latın hərfləri ilə, bir hissəlik SMS-ə sığan (ən çox 160 işarə)."""
+    head = 'Geri zeng: %s%s. ' % (name + ', ' if name else '', phone)
+    return ''.join(c if ' ' <= c <= '~' else '?' for c in (head + ' '.join(body.split())).translate(PLAIN))[:160].rstrip()
 
 
 def can_text():
@@ -807,6 +817,7 @@ class Call(threading.Thread):
         self.client = None                              # müştəri bazasından zəng edən haqqında sətir; None: hələ soruşulmayıb
         self.uid = '%s-%s' % (datetime.now(TZ).strftime('%Y%m%d%H%M%S'), os.urandom(6).hex())     # zəng jurnalında bu zəngin açarı
         self.logged, self.topic = None, ''              # zəng jurnala yazılıb (None: hələ cəhd olunmayıb); söhbətin mövzusu
+        self.alerted = False                            # geri zəng istəyi əməkdaşa SMS ilə bildirilib
         self.hail = ''                                  # tanınan zəng edən üçün ilk anonsun tapşırığı: «Salam, … bəy, buyurun, sizi dinləyirəm»
         self.finder = threading.Thread(target=self.find_channel, daemon=True)
 
@@ -869,6 +880,9 @@ class Call(threading.Thread):
             except sqlite3.Error as e:
                 log('zəng %d: mesaj yazılmadı: %s' % (self.addr[1], e))
                 return {'error': 'Mesaj yadda saxlanmadı. Üzr istə və sonra zəng etməsini xahiş et.'}
+            if STAFF_SMS and can_text() and MOBILE.match(STAFF_SMS) and not self.alerted and re.sub(r'\D', '', self.caller) not in self.staff:
+                self.alerted = True                 # bir zəngdən bir bildiriş; zəng edənin SMS həddinə düşmür
+                self.sms_go(STAFF_SMS, staff_text(text('name', 40), re.sub(r'[^\d+]', '', phone)[:15], text('message', 300)))
             to = sms.msisdn(phone)
             if SMS_NOTICE and can_text() and MOBILE.match(to) and self.sms_room(to):
                 self.sms_go(to, NOTICE.get(a.get('lang')) or NOTICE['az'])
@@ -929,7 +943,7 @@ class Call(threading.Thread):
 
     def sms_room(self, to):
         """Günlük hədd dolmayıb: bu nömrəyə və cəmi."""
-        n = rows("SELECT COALESCE(SUM(phone='%s'), 0), COUNT(*) FROM ai_sms WHERE ok=1 AND at LIKE '%s%%'" % (to, datetime.now(TZ).strftime('%Y-%m-%d')))
+        n = rows("SELECT COALESCE(SUM(phone='%s'), 0), COUNT(*) FROM ai_sms WHERE ok=1 AND at LIKE '%s%%' AND phone<>'%s'" % (to, datetime.now(TZ).strftime('%Y-%m-%d'), STAFF_SMS or '-'))
         return bool(n) and n[0][0] < SMS_NUMBER and n[0][1] < SMS_DAY
 
     def sms_go(self, to, body, wait=0, channel='sms'):
